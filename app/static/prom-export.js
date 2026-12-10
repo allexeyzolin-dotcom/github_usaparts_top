@@ -1,6 +1,10 @@
 (() => {
   const button = document.getElementById('prom-check-photos');
   if (!button) return;
+  const onlyNew = document.querySelector('input[name="only_new"][type="checkbox"]');
+  onlyNew?.addEventListener('change', () => {
+    onlyNew.form.requestSubmit(onlyNew.form.querySelector('button[name="action"][value="preview"]'));
+  });
   const summary = document.getElementById('prom-photo-summary');
   function checkImage(url) {
     return new Promise(resolve => {

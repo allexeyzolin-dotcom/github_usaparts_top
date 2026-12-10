@@ -27,6 +27,35 @@ def key(value):
     return ''.join(c for c in clean_text(value).upper() if c.isalnum())
 
 
+def new_product_external_id(code):
+    return 'revision-' + hashlib.sha256(key(code).encode()).hexdigest()[:24]
+
+
+def partition_new_records(records, references, links):
+    """Split counted cards using known Prom identities, including hidden/unavailable listings."""
+    reference_index = {}
+    for ref in references:
+        for code in ref.get('codes', []):
+            reference_index.setdefault(key(code), []).append(ref)
+    linked_parts = {link['part_id'] for link in links if link.get('part_id') is not None}
+    linked_codes = {key(link.get('sku')) for link in links} - {''}
+    external_ids = {str(row['external_id']) for row in [*references, *links] if row.get('external_id')}
+    groups, existing_groups = {}, set()
+    for record in records:
+        code, brand = key(record['code']), key(record['brand'])
+        group = (brand, code, bool(record['used']))
+        groups.setdefault(group, []).append(record)
+        matching = [ref for ref in reference_index.get(code, [])
+                    if not brand or not key(ref.get('brand')) or key(ref.get('brand')) == brand]
+        if (matching or record.get('part_id') in linked_parts or code in linked_codes
+                or new_product_external_id(record['code']) in external_ids):
+            existing_groups.add(group)
+    new, existing = [], []
+    for group, cards in groups.items():
+        (existing if group in existing_groups else new).extend(cards)
+    return new, existing
+
+
 def decimal_option(value, label, minimum, maximum):
     try:
         result = Decimal(str(value).replace(',', '.'))
@@ -242,7 +271,7 @@ def prepare_products(records, references, links, rate, markup, category_override
             continue
         link = mapped[0] if mapped else reference
         item['remote_id'] = str(link.get('remote_id') or '') if link else ''
-        item['external_id'] = (str(link.get('external_id') or '') if link else '') or ('revision-' + hashlib.sha256(key(item['code']).encode()).hexdigest()[:24])
+        item['external_id'] = (str(link.get('external_id') or '') if link else '') or new_product_external_id(item['code'])
         item['sku'] = str(link.get('sku') or item['code']) if link else item['code']
         category = reference if reference and reference.get('category_id') else infer_category(item['name'], references)
         item['category_id'] = str(category_overrides.get(str(item['id'])) or (category.get('category_id') if category else '') or '')

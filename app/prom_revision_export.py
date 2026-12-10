@@ -4,7 +4,8 @@ import secrets
 from decimal import Decimal
 from flask import g, jsonify, render_template, request, session, Response
 
-from .prom_export import decimal_option, read_reference, prepare_products, download_bytes, key as article_key
+from .prom_export import (decimal_option, read_reference, prepare_products, download_bytes,
+                          partition_new_records, key as article_key)
 
 
 REFERENCE_SETTING = 'revision_prom_export_reference'
@@ -31,6 +32,7 @@ def register_prom_revision_export(site, revision_access, valid_token, collect_re
         options = {'rate': str(values.get('rate', session.get('prom_export_rate', '46'))),
                    'markup': str(values.get('markup', session.get('prom_export_markup', '25'))),
                    'chunk_size': str(values.get('chunk_size', '640')),
+                   'only_new': str(values.get('only_new', '')).lower() in {'1', 'on', 'true'},
                    'include_zero': (request.method == 'GET' and 'include_zero' not in values) or str(values.get('include_zero', '')).lower() in {'1', 'on', 'true'}}
         error = ''
         with site.SessionLocal() as db:
@@ -66,7 +68,16 @@ def register_prom_revision_export(site, revision_access, valid_token, collect_re
             model = site.marketplace_models.Link
             links = [{field: getattr(row, field) for field in ('part_id', 'remote_id', 'external_id', 'sku')}
                      for row in db.query(model)]
+            new_records, existing_records = partition_new_records(records, reference['records'], links)
+            existing_ids = {row['id'] for row in existing_records}
+            if options['only_new']:
+                records = new_records
+                if not reference['records'] and not links:
+                    error = error or 'Для звірки завантажте XLSX-експорт Prom або оновіть каталог у «Маркетплейси».'
+                    records = []
             ready, issues = prepare_products(records, reference['records'], links, rate, markup, applied_overrides)
+            new_count = sum(row['id'] not in existing_ids for row in ready)
+            excluded_existing_count = len(existing_records) if options['only_new'] else 0
             if request.method == 'POST' and values.get('action') == 'download' and not error:
                 if ready and (not issues or values.get('only_ready') == '1'):
                     payload, filename, mimetype = download_bytes(ready, int(options['chunk_size']))
@@ -79,11 +90,15 @@ def register_prom_revision_export(site, revision_access, valid_token, collect_re
                     session['prom_export_rate'], session['prom_export_markup'] = str(rate), str(markup)
                     return Response(payload, mimetype=mimetype, headers={
                         'Content-Disposition': f'attachment; filename="{filename}"', 'Cache-Control': 'no-store',
-                        'X-Product-Count': str(len(ready)), 'X-Skipped-Card-Count': str(len(issues))})
-                error = 'Виправте картки з помилками або явно оберіть експорт лише готових карток.' if issues else 'У ревізії немає товарів для експорту.'
+                        'X-Product-Count': str(len(ready)), 'X-Skipped-Card-Count': str(len(issues)),
+                        'X-Excluded-Existing-Card-Count': str(excluded_existing_count)})
+                error = ('Виправте картки з помилками або явно оберіть експорт лише готових карток.' if issues else
+                         'Нових товарів для Prom немає за поточними параметрами.' if options['only_new'] else
+                         'У ревізії немає товарів для експорту.')
             categories = {str(row['category_id']): row.get('category_url', '') for row in reference['records'] if row.get('category_id')}
             if getattr(g, 'native_revision_authorized', False):
                 response = jsonify(ok=not error, error=error, ready_count=len(ready), issue_count=len(issues),
+                    new_count=new_count, existing_count=len(existing_records), excluded_existing_count=excluded_existing_count,
                     options=options, reference=reference['source'])
                 if error:
                     response.status_code = 422
@@ -91,7 +106,8 @@ def register_prom_revision_export(site, revision_access, valid_token, collect_re
                 response = site.app.make_response(render_template('revision_export_prom.html',
                     products=ready, issues=issues, options=options, error=error, reference=reference,
                     categories=sorted(categories.items()), revision_token=session['revision_token'],
-                    existing_count=sum(bool(row['remote_id']) for row in ready)))
+                    existing_count=len(existing_records), new_count=new_count,
+                    excluded_existing_count=excluded_existing_count))
             response.headers['Cache-Control'] = 'no-store'
             response.headers['Referrer-Policy'] = 'no-referrer'
             return response

@@ -8,7 +8,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 import test_inventory_revision as fixtures
-from app.prom_export import HEADERS, NS, prepare_products, download_bytes, read_reference
+from app.prom_export import (HEADERS, NS, prepare_products, download_bytes, read_reference,
+                             partition_new_records, new_product_external_id)
 
 site = fixtures.site
 
@@ -89,6 +90,128 @@ class PromExportTests(unittest.TestCase):
         self.assertEqual(values['A2'][0], '0001')
         self.assertEqual(values['S2'][0], 'original-0001')
         self.assertEqual(values['T2'][0], '2795634464')
+
+    def test_only_new_excludes_reference_and_linked_products_before_validation(self):
+        known = self.create(part_number='LINKED', price_usd='0')
+        self.create(part_number='LINKED', price_usd='25', duplicate_action='new_card')
+        self.create(part_number='REF-001')
+        self.create(part_number='NEW-001', name='Нова для каталогу вживана деталь')
+        self.reference['records'] = [{'codes': ['REF001'], 'brand': 'VAG',
+                                     'remote_id': '12345', 'sku': 'internal-reference'}]
+        with self.sessions.begin() as db:
+            part_id = db.get(site.RevisionPublication, known['id']).part_id
+            db.add(site.marketplace_models.Link(part_id=part_id, remote_id='2795634464',
+                                               sku='internal-linked', remote_qty=0, remote_status='draft'))
+        response = self.download(only_new='1')
+        self.assertIn('.xlsx', response.headers['Content-Disposition'])
+        self.assertEqual(response.headers['X-Product-Count'], '1')
+        self.assertEqual(response.headers['X-Excluded-Existing-Card-Count'], '3')
+        self.assertEqual(response.headers['X-Skipped-Card-Count'], '0')
+        values = cells(response.data)
+        self.assertEqual(values['A2'][0], 'NEW-001')
+        self.assertEqual(values['T2'][0], '')
+        self.assertEqual(values['AH2'][0], 'Б/В')
+        self.assertNotIn('A3', values)
+        # The full export still validates all cards, including the old invalid price.
+        self.assertNotIn('attachment', self.download().headers.get('Content-Disposition', ''))
+
+    def test_only_new_uses_sku_and_external_id_without_a_part_mapping(self):
+        self.create(part_number='SKU-001')
+        self.create(part_number='EXTERNAL-001')
+        self.create(part_number='NEW-001')
+        with self.sessions.begin() as db:
+            db.add_all([
+                site.marketplace_models.Link(remote_id='1', sku='s k u / 001', remote_status='not_on_display'),
+                site.marketplace_models.Link(remote_id='2', sku='changed-sku',
+                    external_id=new_product_external_id('EXTERNAL-001')),
+            ])
+        response = self.download(only_new='true')
+        self.assertEqual(response.headers['X-Excluded-Existing-Card-Count'], '2')
+        self.assertEqual(cells(response.data)['A2'][0], 'NEW-001')
+        self.assertEqual(self.download().headers['X-Product-Count'], '3')
+
+    def test_only_new_keeps_validation_of_new_cards_and_merges_new_duplicates(self):
+        self.create(part_number='OLD')
+        self.create(part_number='NEW-001')
+        self.create(part_number='NEW-001', duplicate_action='new_card', qty='3')
+        self.create(part_number='BAD-NEW', price_usd='0')
+        self.reference['records'] = [{'codes': ['OLD'], 'brand': 'VAG', 'remote_id': '12345'}]
+        blocked = self.download(only_new='1')
+        self.assertNotIn('attachment', blocked.headers.get('Content-Disposition', ''))
+        self.assertIn('BAD-NEW', blocked.text)
+        accepted = self.download(only_new='1', only_ready='1')
+        self.assertEqual(accepted.headers['X-Product-Count'], '1')
+        self.assertEqual(accepted.headers['X-Skipped-Card-Count'], '1')
+        self.assertEqual(cells(accepted.data)['N2'][0], '5')
+
+    def test_only_new_with_no_comparison_data_or_no_new_products_has_no_download(self):
+        self.create()
+        missing = self.download(only_new='1')
+        self.assertNotIn('attachment', missing.headers.get('Content-Disposition', ''))
+        self.assertIn('Для звірки завантажте XLSX', missing.text)
+        self.reference['records'] = [{'codes': ['REV001'], 'brand': 'VAG', 'remote_id': '12345'}]
+        empty = self.download(only_new='1')
+        self.assertNotIn('attachment', empty.headers.get('Content-Disposition', ''))
+        self.assertIn('Нових товарів для Prom немає', empty.text)
+        self.assertIn('Завантажити лише нові для Prom', empty.text)
+
+    def test_only_new_get_preview_and_reference_upload_keep_the_option(self):
+        self.create(part_number='OLD')
+        self.create(part_number='NEW')
+        # Build a genuine XLSX reference and exercise its upload while the filter is selected.
+        reference = self.download().data
+        self.reference_patch.stop()
+        response = self.client.post('/admin/revision/export/prom', data={
+            'revision_token': 'revision-test-token', 'action': 'reference', 'only_new': '1',
+            'rate': '46', 'markup': '25', 'chunk_size': '640', 'include_zero': '1',
+            'reference': (io.BytesIO(reference), 'current-prom.xlsx')})
+        self.assertIn('Нових товарів для Prom немає', response.text)
+        self.assertRegex(response.text, r'name="only_new" value="1" checked')
+        self.assertIn('name="only_new" value="1"', response.text)
+        page = self.client.get('/admin/revision/export/prom?only_new=1')
+        self.assertIn('Нових товарів для Prom немає', page.text)
+        self.assertIn('current-prom.xlsx', page.text)
+        # No filter is implied by an earlier preview or download.
+        full = self.client.get('/admin/revision/export/prom')
+        self.assertIn('Завантажити для Prom', full.text)
+
+    def test_native_only_new_metadata_and_json_download(self):
+        self.create(part_number='OLD')
+        self.create(part_number='NEW')
+        self.reference['records'] = [{'codes': ['OLD'], 'brand': 'VAG', 'remote_id': '12345'}]
+        site.native_revision_login_failures.clear()
+        with patch.object(site, 'ADMIN_PASSWORD', 'native-export-password'):
+            login = self.client.post('/api/mobile/inventory-revision/login', json={
+                'user_name': 'Тест експорту', 'email': site.ADMIN_EMAIL, 'password': 'native-export-password'})
+            self.assertEqual(login.status_code, 200, login.json)
+            headers = {'Authorization': 'Bearer ' + login.json['token']}
+            preview = self.client.get('/api/mobile/inventory-revision/export/prom?only_new=1', headers=headers)
+            self.assertEqual(preview.status_code, 200, preview.json)
+            self.assertTrue(preview.json['options']['only_new'])
+            self.assertEqual(preview.json['ready_count'], 1)
+            self.assertEqual(preview.json['new_count'], 1)
+            self.assertEqual(preview.json['excluded_existing_count'], 1)
+            response = self.client.post('/api/mobile/inventory-revision/export/prom',
+                json={'action': 'download', 'only_new': True, 'include_zero': True}, headers=headers)
+            self.assertEqual(response.headers['X-Product-Count'], '1')
+            self.assertEqual(cells(response.data)['A2'][0], 'NEW')
+
+    def test_only_new_split_files_contain_only_new_products_and_do_not_mark_them_published(self):
+        self.create(part_number='OLD')
+        self.create(part_number='NEW-001')
+        self.create(part_number='NEW-002')
+        self.reference['records'] = [{'codes': ['OLD'], 'brand': 'VAG', 'remote_id': '12345'}]
+        with self.sessions() as db:
+            before = [(row.id, row.qty, row.price_usd, row.version) for row in db.query(site.RevisionPart)]
+        response = self.download(only_new='1', chunk_size='1')
+        self.assertIn('.zip', response.headers['Content-Disposition'])
+        with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
+            codes = [cells(archive.read(name))['A2'][0] for name in archive.namelist()]
+        self.assertEqual(sorted(codes), ['NEW-001', 'NEW-002'])
+        self.assertEqual(self.download(only_new='1').headers['X-Product-Count'], '2')
+        with self.sessions() as db:
+            self.assertEqual(before, [(row.id, row.qty, row.price_usd, row.version) for row in db.query(site.RevisionPart)])
+            self.assertEqual(db.query(site.marketplace_models.Link).count(), 0)
 
     def test_new_id_is_stable_when_price_quantity_or_manufacturer_changes(self):
         card = self.create()
@@ -179,6 +302,26 @@ class PromWorkbookTests(unittest.TestCase):
         ready, issues = prepare_products(self.records(), [], links, Decimal('46'), Decimal('25'))
         self.assertFalse(ready)
         self.assertIn('Кілька відповідників', issues[0]['error'])
+
+    def test_new_filter_excludes_known_ambiguous_reference_and_external_id(self):
+        record = self.records()[0]
+        references = [{'codes': ['000123'], 'brand': 'VAG', 'remote_id': '1'},
+                      {'codes': ['000123'], 'brand': 'VAG', 'remote_id': '2'}]
+        new, existing = partition_new_records([record], references, [])
+        self.assertEqual(new, [])
+        self.assertEqual(existing, [record])
+        new, existing = partition_new_records([record], [{'codes': ['CHANGED'],
+            'external_id': new_product_external_id('000123')}], [])
+        self.assertFalse(new)
+        self.assertEqual(existing, [record])
+
+    def test_new_filter_does_not_hide_a_manufacturer_conflict_as_an_existing_product(self):
+        references = [{'codes': ['000123'], 'brand': 'BMW', 'remote_id': '1'}]
+        records, existing = partition_new_records(self.records(), references, [])
+        self.assertFalse(existing)
+        ready, issues = prepare_products(records, references, [], Decimal('46'), Decimal('25'))
+        self.assertFalse(ready)
+        self.assertIn('Виробник не збігається', issues[0]['error'])
 
     def test_bad_reference_is_rejected(self):
         with self.assertRaises(ValueError):

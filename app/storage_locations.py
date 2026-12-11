@@ -165,7 +165,8 @@ def register_storage_locations(site):
                 with site.SessionLocal() as db:
                     order = db.get(site.TransitOrder, request.view_args["order_id"])
                     if order:
-                        g.stock_location = clean_location(values.get("storage_location") or order.storage_location)
+                        g.stock_location = clean_location(values.get("storage_location") or order.storage_location,
+                                                         required=not order.not_for_sale)
                         g.stock_location_number = order.part_number.upper()
                         g.stock_location_order_id = order.id
                         g.stock_location_part_id = order.linked_part_id
@@ -174,7 +175,8 @@ def register_storage_locations(site):
                     barcode = re.sub(r"\D", "", str(values.get("barcode", "")))
                     order = next((row for row in site.mobile_transit_orders(db) if row.barcode == barcode and int(row.accepted_qty or 0) < int(row.qty or 0)), None)
                     if order:
-                        g.stock_location = clean_location(values.get("storageLocation") or order.storage_location)
+                        g.stock_location = clean_location(values.get("storageLocation") or order.storage_location,
+                                                         required=not order.not_for_sale)
                         g.stock_location_number = order.part_number.upper()
                         g.stock_location_order_id = order.id
             elif request.endpoint == "confirm_import" and values.get("action") != "skip_all":

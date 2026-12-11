@@ -59,11 +59,11 @@
       <div class="board-position-head"><span>Товар / місце</span><span>Замов.</span><span>На складі</span><span>Ще</span></div>
       {% for row in batch.rows %}
       <div class="board-position" data-stock-complete="{{ '1' if row.stocked == row.qty else '0' }}">
-        <div class="board-product"><span class="board-product-photo">{% if row.photo %}<img src="{{ row.photo }}" alt="{{ row.title }}" loading="lazy">{% else %}{{ icon('package') }}{% endif %}</span><div><strong>{{ row.oem }}</strong><span>{{ row.title }}</span>{% for location in row.locations %}{{ location_badge(location) }}{% endfor %}{% if row.scanned %}<span class="board-scanned">{{ icon('scan-line') }}Відскановано +{{ row.scanned }}</span>{% endif %}{% for order in row.active %}<button type="button" class="board-text-button" data-cabinet-open="transit-editor-{{ order.id }}">Редагувати{% if row.active|length > 1 %} · {{ order.qty }} шт.{% endif %}</button>{% endfor %}</div></div>
+        <div class="board-product"><span class="board-product-photo">{% if row.photo %}<img src="{{ row.photo }}" alt="{{ row.title }}" loading="lazy">{% else %}{{ icon('package') }}{% endif %}</span><div>{% if row.oem %}<strong>{{ row.oem }}</strong>{% endif %}<span>{{ row.title }}</span>{% if row.notForSale %}<small>Не для продажу</small>{% endif %}{% for location in row.locations %}{{ location_badge(location) }}{% endfor %}{% if row.scanned %}<span class="board-scanned">{{ icon('scan-line') }}Відскановано +{{ row.scanned }}</span>{% endif %}{% for order in row.active %}<button type="button" class="board-text-button" data-cabinet-open="transit-editor-{{ order.id }}">Редагувати{% if row.active|length > 1 %} · {{ order.qty }} шт.{% endif %}</button>{% endfor %}</div></div>
         <span>{{ row.qty }}</span><span>{{ row.stocked }}</span><span class="{{ 'board-remaining' if row.qty > row.stocked else '' }}">{{ row.qty - row.stocked or '—' }}</span>
       </div>
       {% endfor %}
-      <div class="board-receipt"><div>{{ icon('scan-line' if batch.scanned else 'smartphone') }}<span>{% if batch.scanned %}У додатку відскановано {{ batch.scanned }} шт. для зарахування{% elif batch.stage == 'done' %}Усе замовлення зараховано на склад{% else %}Зарахування стане доступним після сканування в додатку{% endif %}</span></div><div class="board-receipt-actions"><form id="print-transit-batch-form-{{ batch.id }}" method="post" action="{{ url_for('print_transit_batch_barcodes', batch_id=batch.id) }}"><input type="hidden" name="label_qty" value=""><button type="button" class="btn ghost" data-print-batch="{{ batch.id }}">{{ icon('printer') }} Етикетки</button></form><button type="button" class="btn primary" {% if not batch.scanned %}disabled{% endif %} data-cabinet-open="receive-{{ batch.id }}">{{ icon('check') }}{% if batch.scanned %}Зарахувати {{ batch.scanned }} шт.{% else %}Зарахувати на склад{% endif %}</button></div></div>
+      <div class="board-receipt"><div>{{ icon('scan-line' if batch.scanned else 'smartphone') }}<span>{% if batch.hasReceiptOnly %}Позиції «Не для продажу» можна підтвердити на сайті{% elif batch.scanned %}У додатку відскановано {{ batch.scanned }} шт. для зарахування{% elif batch.stage == 'done' %}Усе замовлення прийнято{% else %}Зарахування стане доступним після сканування в додатку{% endif %}</span></div><div class="board-receipt-actions"><form id="print-transit-batch-form-{{ batch.id }}" method="post" action="{{ url_for('print_transit_batch_barcodes', batch_id=batch.id) }}"><input type="hidden" name="label_qty" value=""><button type="button" class="btn ghost" data-print-batch="{{ batch.id }}">{{ icon('printer') }} Етикетки</button></form><button type="button" class="btn primary" {% if not batch.ready %}disabled{% endif %} data-cabinet-open="receive-{{ batch.id }}">{{ icon('check') }}{% if batch.hasReceiptOnly %}Прийом на складі{% elif batch.scanned %}Зарахувати {{ batch.scanned }} шт.{% else %}Зарахувати на склад{% endif %}</button></div></div>
     </div>
   </article>
   {% endfor %}
@@ -71,9 +71,28 @@
 {% include '_new_transit_order.html' %}
 {% for batch in board_batches %}
 <dialog id="delivery-{{ batch.id }}" class="cabinet-dialog" aria-label="Перевізник і доставка"><div class="cabinet-dialog-head"><div><h3>Перевізник і доставка</h3><p class="muted">{{ batch.name }}</p></div><button type="button" class="btn ghost board-icon-button" data-cabinet-close aria-label="Закрити">{{ icon('x') }}</button></div><form method="post" action="{{ url_for('admin_transit_delivery', batch_id=batch.id) }}" class="stack"><input type="hidden" name="csrf_token" value="{{ transit_delivery_csrf }}">{{ delivery_fields(batch.delivery, batch.id) }}<button type="submit" class="btn primary">Зберегти доставку</button></form></dialog>
-<dialog id="receive-{{ batch.id }}" class="cabinet-dialog" aria-label="Зарахувати відскановане"><div class="cabinet-dialog-head"><div><h3>Зарахувати відскановане</h3><p class="muted">{{ batch.name }}</p></div><button type="button" class="btn ghost" data-cabinet-close>Закрити</button></div><div class="stack">{% for order in batch.ready %}<form method="post" action="{{ url_for('admin_transit_arrive', order_id=order.id) }}" class="stack board-receive-form"><strong>{{ order.partNumber }} · {{ order.acceptedQty }} шт.</strong><span class="muted">{{ order.title }}</span>{{ location_field(order.storageLocation) }}<input type="hidden" name="label_qty" value="{{ order.acceptedQty }}"><label class="board-checkbox"><input type="checkbox" name="print_labels" value="1"> Роздрукувати етикетки після прийому</label><button type="submit" class="btn primary">Зарахувати {{ order.acceptedQty }} шт.</button></form>{% else %}<p class="muted">Спочатку відскануйте товар у додатку.</p>{% endfor %}</div></dialog>
+<dialog id="receive-{{ batch.id }}" class="cabinet-dialog" aria-label="Прийом на складі">
+  <div class="cabinet-dialog-head"><div><h3>Прийом на складі</h3><p class="muted">{{ batch.name }}</p></div><button type="button" class="btn ghost" data-cabinet-close>Закрити</button></div>
+  <div class="stack">
+  {% for order in batch.ready %}
+    {% set receipt_qty = order.acceptedQty or order.qty %}
+    <form method="post" action="{{ url_for('admin_transit_arrive', order_id=order.id) }}" class="stack board-receive-form">
+      <strong>{{ order.partNumber or order.title }} · {{ receipt_qty }} шт.</strong>
+      {% if order.partNumber %}<span class="muted">{{ order.title }}</span>{% endif %}
+      {% if order.notForSale %}
+        <span class="muted">Не для продажу · після підтвердження позиція перейде в архів</span>
+        <input type="hidden" name="confirm_receipt" value="1">
+      {% endif %}
+      {{ location_field(order.storageLocation, required=not order.notForSale) }}
+      {% if not order.notForSale %}<input type="hidden" name="label_qty" value="{{ receipt_qty }}">{% endif %}
+      <label class="board-checkbox"><input type="checkbox" name="print_labels" value="1"> Роздрукувати етикетки після прийому</label>
+      <button type="submit" class="btn primary">{{ 'Підтвердити прийом' if order.notForSale else 'Зарахувати' }} {{ receipt_qty }} шт.</button>
+    </form>
+  {% else %}<p class="muted">Спочатку відскануйте товар у додатку.</p>{% endfor %}
+  </div>
+</dialog>
 {% for order in batch['items'] if not order.archivedAt %}{% include '_transit_item_editor.html' %}{% endfor %}
 {% endfor %}
 <script defer src="{{ url_for('static', filename='transit-forms.js') }}?v=20261117-3"></script>
-<script defer src="{{ url_for('static', filename='transit-board.js') }}?v=20261117-3"></script>
+<script defer src="{{ url_for('static', filename='transit-board.js') }}?v=20261211-1"></script>
 {% endblock %}

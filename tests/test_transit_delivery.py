@@ -111,6 +111,49 @@ class TransitDeliveryTests(unittest.TestCase):
             self.assertEqual(db.query(site.TransitOrder).count(), 0)
             self.assertEqual(db.query(site.PartTemplate).count(), 0)
 
+    def test_not_for_sale_order_without_oem_or_price_is_received_on_site(self):
+        self.login()
+        self.client.post("/admin/transit/create", data={
+            "not_for_sale": "1", "title": "Пакування", "qty": "2", "carrier": "nova_poshta",
+        })
+        with self.sessions() as db:
+            order = db.query(site.TransitOrder).one()
+            order_id = order.id
+            self.assertTrue(order.not_for_sale)
+            self.assertEqual((order.part_number, order.price_usd, order.accepted_qty), ("", 0, 0))
+            self.assertEqual(db.query(site.PartTemplate).count(), 0)
+        page = self.client.get("/admin/transit").get_data(as_text=True)
+        self.assertIn("Підтвердити прийом 2 шт.", page)
+        for _ in range(2):
+            self.client.post(f"/admin/transit/{order_id}/arrive", data={"confirm_receipt": "1"})
+        with self.sessions() as db:
+            order = db.query(site.TransitOrder).one()
+            self.assertIsNotNone(order.archived_at)
+            self.assertEqual(order.accepted_qty, 2)
+            self.assertEqual(db.query(site.Part).count(), 0)
+            self.assertEqual(db.query(site.PartTemplate).count(), 0)
+
+    def test_not_for_sale_draft_with_existing_oem_never_increases_stock(self):
+        self.login()
+        with self.sessions.begin() as db:
+            db.add(site.Part(warehouse_id=1, part_number="SAME-1", qty=4, in_stock=True))
+        self.client.post("/admin/transit/draft-item", data={
+            "not_for_sale": "1", "part_number": "SAME-1", "title": "Для майстерні",
+            "qty": "1", "carrier": "nova_poshta",
+        })
+        self.client.post("/admin/transit/create")
+        with self.sessions() as db:
+            order = db.query(site.TransitOrder).one()
+            self.assertTrue(order.not_for_sale)
+            self.assertIsNone(order.linked_part_id)
+            self.assertIsNone(order.part_template_id)
+            order_id = order.id
+        self.client.post(f"/admin/transit/{order_id}/arrive", data={"confirm_receipt": "1"})
+        with self.sessions() as db:
+            self.assertIsNotNone(db.get(site.TransitOrder, order_id).archived_at)
+            self.assertEqual(db.query(site.Part).one().qty, 4)
+            self.assertEqual(db.query(site.PartTemplate).count(), 0)
+
     def test_draft_preserves_shared_delivery_fields_and_all_positions(self):
         self.login()
         for index in (1, 2):

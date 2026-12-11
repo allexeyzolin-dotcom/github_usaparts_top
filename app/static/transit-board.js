@@ -61,8 +61,23 @@
     const status = form.querySelector('[data-role="status"]');
     const create = form.hasAttribute('data-create-transit');
     if (!code || !title || !price || !status) return;
-    let timer, sequence = 0, previous = code.value.trim(), resolved = '', pending;
+    const notForSale = form.elements.not_for_sale;
+    let timer, sequence = 0, previous = code.value.trim(), resolved = '';
     const message = (text, tone = '') => {status.textContent = text;status.className = 'transit-lookup ' + tone;};
+    const updateSaleMode = () => {
+      const optional = notForSale.checked;
+      clearTimeout(timer);
+      sequence++;
+      resolved = '';
+      form.querySelectorAll('[data-sale-required]').forEach(marker => marker.hidden = optional);
+      code.required = price.required = false;
+      price.min = '0';
+      if (optional && photo) photo.value = '';
+      message(optional ? 'Підтвердьте прийом на сайті, щоб перенести позицію в архів.'
+        : 'Введіть OEM — опис і ціна підставляться з картки товару.');
+    };
+    notForSale?.addEventListener('change', updateSaleMode);
+    if (notForSale) updateSaleMode();
     async function lookup() {
       const value = code.value.trim().toUpperCase(), attempt = ++sequence;
       code.value = value;
@@ -86,19 +101,23 @@
     code.addEventListener('input', () => {
       clearTimeout(timer);sequence++;resolved = '';
       const value = code.value.trim();
+      if (notForSale?.checked) {previous = value; return;}
       if (previous && previous.toUpperCase() !== value.toUpperCase()) {title.value = '';price.value = '';if (photo) photo.value = '';if (description) description.value = '';}
       previous = value;
-      timer = setTimeout(() => {pending = lookup();}, 280);
+      timer = setTimeout(lookup, 280);
     });
     if (!create) return;
     form.addEventListener('submit', async event => {
       event.preventDefault();
       const add = event.submitter?.hasAttribute('data-draft-add');
-      const hasItem = !!(code.value.trim() || title.value.trim());
+      const optional = notForSale.checked;
+      const hasItem = !!(optional || code.value.trim() || title.value.trim());
       const hasDraft = !!form.querySelector('.transit-draft-line');
-      if ((add || hasItem) && resolved !== code.value.trim().toUpperCase()) {clearTimeout(timer);await (pending = lookup());}
+      if (!optional && (add || hasItem) && resolved !== code.value.trim().toUpperCase()) {clearTimeout(timer);await lookup();}
       if (add || hasItem || !hasDraft) {
-        for (const field of [code, title, price, form.elements.qty]) {field.required = true;if (!field.reportValidity()) return;}
+        code.required = price.required = !optional;
+        title.required = form.elements.qty.required = true;
+        for (const field of [code, title, price, form.elements.qty]) {if (!field.reportValidity()) return;}
       } else {code.required = false;title.required = false;price.required = false;}
       if (!add) {
         for (const field of form.querySelectorAll('input,select,textarea')) {

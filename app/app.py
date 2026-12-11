@@ -209,6 +209,7 @@ class PartSearchProfile(Base):
 
 class TransitOrder(Base):
     __tablename__ = "transit_orders"
+    not_for_sale = Column(Boolean, nullable=False, default=False)
     storage_location = Column(String(255), nullable=False, default="")
     id = Column(Integer, primary_key=True)
     batch_id = Column(String(64), nullable=False, default="")
@@ -2575,6 +2576,7 @@ def serialize_transit_order(db, order: TransitOrder):
         "batchId": normalize_text(order.batch_id or "").strip(),
         "delivery": transit_delivery.serialize(db, order.batch_id),
         "partNumber": normalize_text(order.part_number or ""),
+        "notForSale": bool(order.not_for_sale),
         "barcode": normalize_text(order.barcode or ""),
         "title": normalize_text(order.title or ""),
         "serviceInfo": normalize_text(order.service_info or ""),
@@ -2659,7 +2661,8 @@ def build_transit_arrival_telegram_message(orders: list[TransitOrder]) -> str:
     ]
     for order in accepted_orders[:8]:
         delta = max(int(order.accepted_qty or 0) - int(order.arrival_notified_qty or 0), 0)
-        lines.append(f"- {normalize_text(order.part_number or '').strip() or '-'} • {delta} шт.")
+        label = order.part_number or order.title
+        lines.append(f"- {label} • {delta} шт.")
         if location_line(order):
             lines.append(location_line(order))
     if len(accepted_orders) > 8:
@@ -2828,12 +2831,14 @@ def get_transit_draft_items():
         part_number = normalize_text(raw.get("partNumber") or "").strip().upper()
         title = normalize_text(raw.get("title") or "").strip()
         qty = max(int(raw.get("qty") or 0), 0)
-        if not draft_id or not part_number or not title or qty <= 0:
+        not_for_sale = raw.get("notForSale") is True
+        if not draft_id or (not part_number and not not_for_sale) or not title or qty <= 0:
             continue
         items.append(
             {
                 "draftId": draft_id,
                 "partNumber": part_number,
+                "notForSale": not_for_sale,
                 "storageLocation": normalize_text(raw.get("storageLocation") or "").strip(),
                 "title": title,
                 "serviceInfo": normalize_text(raw.get("serviceInfo") or "").strip(),
@@ -2920,6 +2925,7 @@ def prepare_transit_item_input(
     existing_photo_url="",
     photo_file=None,
     upload_suffix="new",
+    not_for_sale=False,
 ):
     part_number = normalize_text(part_number_value or "").strip().upper()
     title = normalize_text(title_value or "").strip()
@@ -2928,7 +2934,7 @@ def prepare_transit_item_input(
     qty = max(int(qty_value or 0), 0)
     existing_photo_url = normalize_text(existing_photo_url or "").strip()
     uploaded_photo_url = save_upload(photo_file, f"transit_{upload_suffix or part_number or 'new'}") if photo_file else ""
-    source_part, template = resolve_transit_source(db, part_number)
+    source_part, template = (None, None) if not_for_sale else resolve_transit_source(db, part_number)
 
     if source_part:
         if not title:
@@ -2951,10 +2957,10 @@ def prepare_transit_item_input(
     if not photo_url and template:
         photo_url = primary_template_photo(template)
 
-    if not part_number or not title or qty <= 0:
+    if (not part_number and not not_for_sale) or not title or qty <= 0:
         raise ValueError("invalid_transit_item")
 
-    if not source_part and not template:
+    if not not_for_sale and not source_part and not template:
         template, _ = ensure_transit_template_card(
             db,
             part_number=part_number,
@@ -2973,6 +2979,7 @@ def prepare_transit_item_input(
 
     return {
         "partNumber": part_number,
+        "notForSale": not_for_sale,
         "storageLocation": request_location(),
         "title": title,
         "serviceInfo": service_info,
@@ -2985,6 +2992,7 @@ def prepare_transit_item_input(
 
 
 def persist_transit_order(db, item: dict, short_description: str, full_description: str, batch_id: str):
+    not_for_sale = item.get("notForSale") is True
     part_number = normalize_text(item.get("partNumber") or "").strip().upper()
     title = normalize_text(item.get("title") or "").strip()
     service_info = normalize_text(item.get("serviceInfo") or "").strip()
@@ -2993,12 +3001,12 @@ def persist_transit_order(db, item: dict, short_description: str, full_descripti
     photo_url = normalize_text(item.get("photoUrl") or "").strip()
     if not short_description:
         short_description = " / ".join(part for part in [part_number, title] if part)
-    source_part, template = resolve_transit_source(db, part_number)
+    source_part, template = (None, None) if not_for_sale else resolve_transit_source(db, part_number)
     linked_part_id = source_part.id if source_part else None
     template_id = None
     barcode = source_part.barcode if source_part else ""
 
-    if not source_part:
+    if not not_for_sale and not source_part:
         template, created = upsert_part_template(
             db,
             part_number,
@@ -3023,11 +3031,12 @@ def persist_transit_order(db, item: dict, short_description: str, full_descripti
             ),
             "info",
         )
-    elif not photo_url:
+    elif source_part and not photo_url:
         photo_url = primary_part_photo(source_part)
 
     order = TransitOrder(
         batch_id=batch_id,
+        not_for_sale=not_for_sale,
         part_template_id=template_id,
         linked_part_id=linked_part_id,
         part_number=part_number,
@@ -3052,7 +3061,7 @@ def persist_transit_order(db, item: dict, short_description: str, full_descripti
 def apply_transit_arrival_to_part(db, order: TransitOrder):
     accepted_qty = max(int(order.accepted_qty or 0), 0)
     part_number = normalize_text(order.part_number or "").strip().upper()
-    if accepted_qty <= 0 or not part_number:
+    if order.not_for_sale or accepted_qty <= 0 or not part_number:
         return None, 0
 
     order.storage_location = clean_location(request_location() or order.storage_location)
@@ -8716,6 +8725,7 @@ def seed_if_empty():
             conn.exec_driver_sql("ALTER TABLE receiving_draft_items ALTER COLUMN warehouse_id DROP NOT NULL")
             conn.exec_driver_sql("ALTER TABLE transit_orders ADD COLUMN IF NOT EXISTS batch_id VARCHAR(64) NOT NULL DEFAULT ''")
             conn.exec_driver_sql("ALTER TABLE transit_orders ADD COLUMN IF NOT EXISTS accepted_qty INTEGER NOT NULL DEFAULT 0")
+            conn.exec_driver_sql("ALTER TABLE transit_orders ADD COLUMN IF NOT EXISTS not_for_sale BOOLEAN NOT NULL DEFAULT false")
             conn.exec_driver_sql("ALTER TABLE transit_orders ADD COLUMN IF NOT EXISTS arrival_notified_qty INTEGER NOT NULL DEFAULT 0")
             conn.exec_driver_sql("ALTER TABLE transit_orders ADD COLUMN IF NOT EXISTS labels_printed_at TIMESTAMP NULL")
             conn.exec_driver_sql("ALTER TABLE transit_orders ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP NULL")
@@ -10957,6 +10967,7 @@ def admin_transit_draft_add():
             existing_photo_url=request.form.get("existing_photo_url"),
             photo_file=request.files.get("photo"),
             upload_suffix=request.form.get("part_number") or "draft",
+            not_for_sale=request.form.get("not_for_sale") == "1",
         )
         draft_items = get_transit_draft_items()
         draft_items.append(
@@ -10967,12 +10978,12 @@ def admin_transit_draft_add():
         )
         save_transit_draft(draft_items, short_description, full_description)
         db.commit()
-        flash(f'Позицію {item["partNumber"]} додано до списку', "success")
+        flash(f'Позицію {item["partNumber"] or item["title"]} додано до списку', "success")
         return redirect(url_for("admin_transit", _anchor="new-transit"))
     except ValueError:
         db.rollback()
         save_transit_draft(get_transit_draft_items(), short_description, full_description)
-        flash("Вкажіть OEM номер, опис товару і кількість більше нуля", "error")
+        flash("Вкажіть опис і додатну кількість. Для продажу потрібен OEM номер.", "error")
         return redirect(url_for("admin_transit", _anchor="new-transit"))
     finally:
         db.close()
@@ -11009,12 +11020,14 @@ def admin_transit_create():
         current_service_info = normalize_text(request.form.get("service_info") or "").strip()
         current_qty_raw = (request.form.get("qty") or "").strip()
         current_price_raw = (request.form.get("price_usd") or "").strip()
+        not_for_sale = request.form.get("not_for_sale") == "1"
         has_current_photo = bool(getattr(request.files.get("photo"), "filename", "").strip())
         has_current_payload = any(
             [
                 current_part_number,
                 current_title,
                 current_service_info,
+                not_for_sale,
                 current_qty_raw not in {"", "1"},
                 current_price_raw not in {"", "0", "0.0", "0.00"},
                 has_current_photo,
@@ -11035,6 +11048,7 @@ def admin_transit_create():
                         existing_photo_url=request.form.get("existing_photo_url"),
                         photo_file=request.files.get("photo"),
                         upload_suffix=request.form.get("part_number") or "single",
+                        not_for_sale=not_for_sale,
                     ),
                 }
             )
@@ -11051,12 +11065,12 @@ def admin_transit_create():
                 part for part in [item.get("partNumber") or "", item.get("title") or ""] if part
             )
             order = persist_transit_order(db, item, order_short_description, full_description, batch_id)
-            created_numbers.append(order.part_number)
+            created_numbers.append(order.part_number or order.title)
             flash_news(
                 db,
                 "transit",
                 "Додано товар в дорозі",
-                f"Замовлення {order.part_number} додано у вкладку товарів в дорозі.",
+                f"Замовлення {order.part_number or order.title} додано у вкладку товарів в дорозі.",
                 "success",
             )
         transit_delivery.save_shipment(db, batch_id, delivery_values, created=True)
@@ -11075,7 +11089,7 @@ def admin_transit_create():
     except ValueError:
         db.rollback()
         save_transit_draft(draft_items, short_description, full_description)
-        flash("Перевірте кількість і ціну товару", "error")
+        flash("Перевірте опис, кількість та дані товару.", "error")
         return redirect(url_for("admin_transit"))
     finally:
         db.close()
@@ -11086,12 +11100,12 @@ def admin_transit_create():
 def admin_transit_update(order_id):
     db = SessionLocal()
     try:
-        order = db.get(TransitOrder, order_id)
-        if not order:
+        order = db.query(TransitOrder).filter_by(id=order_id).with_for_update().one_or_none()
+        if not order or order.archived_at is not None:
             flash("Замовлення в дорозі не знайдено", "error")
             return redirect(url_for("admin_transit"))
 
-        part_number = normalize_text(request.form.get("part_number") or order.part_number).strip().upper()
+        part_number = normalize_text(request.form.get("part_number", order.part_number)).strip().upper()
         title = normalize_text(request.form.get("title") or "").strip()
         service_info = normalize_text(request.form.get("service_info") or "").strip()
         short_description = normalize_text(request.form.get("short_description") or "").strip()
@@ -11100,7 +11114,7 @@ def admin_transit_update(order_id):
         qty = max(int(request.form.get("qty") or 0), 0)
         existing_photo_url = normalize_text(request.form.get("existing_photo_url") or order.photo_urls or "").strip()
         uploaded_photo_url = save_upload(request.files.get("photo"), f"transit_{order_id}")
-        source_part, template = resolve_transit_source(db, part_number)
+        source_part, template = (None, None) if order.not_for_sale else resolve_transit_source(db, part_number)
 
         if source_part:
             if not title:
@@ -11125,8 +11139,8 @@ def admin_transit_update(order_id):
 
         if not short_description:
             short_description = " / ".join(part for part in [part_number, title] if part)
-        if not part_number or not title or qty <= 0:
-            flash("Вкажіть OEM номер, опис товару і кількість більше нуля", "error")
+        if (not part_number and not order.not_for_sale) or not title or qty <= 0:
+            flash("Вкажіть опис і додатну кількість. Для продажу потрібен OEM номер.", "error")
             return redirect(url_for("admin_transit"))
 
         order.part_number = part_number
@@ -11141,7 +11155,10 @@ def admin_transit_update(order_id):
         order.status = "in_transit"
         order.updated_at = now()
 
-        if source_part:
+        if order.not_for_sale:
+            order.linked_part_id = None
+            order.part_template_id = None
+        elif source_part:
             order.linked_part_id = source_part.id
             order.part_template_id = None
             order.barcode = source_part.barcode or ""
@@ -11217,11 +11234,14 @@ def admin_transit_arrive(order_id):
             flash("Замовлення в дорозі не знайдено", "error")
             return redirect(url_for("admin_transit"))
         if order.archived_at is not None:
-            flash("Цю прийняту кількість уже перенесено на склад.", "info")
+            flash("Цю позицію вже підтверджено.", "info")
             return redirect(url_for("admin_transit"))
 
         normalize_transit_order_progress(db, order)
         accepted_qty = max(int(order.accepted_qty or 0), 0)
+        ordered_qty = int(order.qty or 0)
+        if order.not_for_sale and accepted_qty == 0 and request.form.get("confirm_receipt") == "1":
+            accepted_qty = ordered_qty
         if accepted_qty <= 0:
             flash("Кнопка 'Товар прибув' стане активною після першого сканування в додатку", "error")
             db.rollback()
@@ -11232,13 +11252,18 @@ def admin_transit_arrive(order_id):
         if qty_override == -1:
             flash("Вкажіть коректну кількість етикеток", "error")
             return redirect(url_for("admin_transit"))
-        qty = qty_override if qty_override is not None else max(int(order.qty or 0), 0)
-        ordered_qty = int(order.qty or 0)
-        target_part, added_qty = apply_transit_arrival_to_part(db, order)
-        if not target_part or added_qty <= 0:
-            db.rollback()
-            flash("Не вдалося перенести прийнятий товар на склад. Позицію залишено в дорозі.", "error")
-            return redirect(url_for("admin_transit"))
+        qty = qty_override if qty_override is not None else (accepted_qty if order.not_for_sale else ordered_qty)
+        target_part, added_qty = None, 0
+        if order.not_for_sale:
+            order.accepted_qty = accepted_qty
+            order.status = "in_stock"
+            order.storage_location = clean_location(request_location() or order.storage_location, required=False)
+        else:
+            target_part, added_qty = apply_transit_arrival_to_part(db, order)
+            if not target_part or added_qty <= 0:
+                db.rollback()
+                flash("Не вдалося перенести прийнятий товар на склад. Позицію залишено в дорозі.", "error")
+                return redirect(url_for("admin_transit"))
         pending_order = None
         if accepted_qty < ordered_qty:
             excluded = {"id", "qty", "accepted_qty", "arrival_notified_qty", "archived_at", "updated_at", "status"}
@@ -11252,6 +11277,7 @@ def admin_transit_arrive(order_id):
             order.status = "in_stock"
         order.archived_at = now()
         order.updated_at = now()
+        receipt_label = order.part_number or order.title
         arrival_note = ""
         if target_part and added_qty > 0:
             arrival_note = f" До позиції {target_part.part_number} додано {added_qty} шт."
@@ -11265,7 +11291,7 @@ def admin_transit_arrive(order_id):
                 db,
                 "transit",
                 "Товар прибув",
-                f"Запис {order.part_number} переміщено в архів {format_dt(order.archived_at)} і штрихкоди підготовлено до друку.{arrival_note}",
+                f"Запис {receipt_label} переміщено в архів {format_dt(order.archived_at)} і штрихкоди підготовлено до друку.{arrival_note}",
                 "success",
             )
             db.commit()
@@ -11279,13 +11305,13 @@ def admin_transit_arrive(order_id):
                 )
                 for _ in range(qty)
             ]
-            return render_template("print_labels.html", title=f"Етикетки в дорозі {order.part_number}", labels=labels)
+            return render_template("print_labels.html", title=f"Етикетки в дорозі {receipt_label}", labels=labels)
 
         flash_news(
             db,
             "transit",
             "Товар прибув",
-            f"Запис {order.part_number} переміщено в архів {format_dt(order.archived_at)}.{arrival_note}",
+            f"Запис {receipt_label} переміщено в архів {format_dt(order.archived_at)}.{arrival_note}",
             "success",
         )
         db.commit()

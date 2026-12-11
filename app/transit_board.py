@@ -19,7 +19,9 @@ def build_batches(active, archived, today=None):
         batch['qty'] += item['qty']
         batch['stocked'] += received
         batch['scanned'] += scanned
-        row = batch['rows'].setdefault(item['partNumber'], {'oem': item['partNumber'], 'title': item['title'],
+        not_for_sale = item.get('notForSale', False)
+        row_key = ('receipt', item.get('barcode') or item['id']) if not_for_sale else ('stock', item['partNumber'])
+        row = batch['rows'].setdefault(row_key, {'oem': item['partNumber'], 'title': item['title'], 'notForSale': not_for_sale,
             'photo': item['photoUrl'], 'qty': 0, 'stocked': 0, 'scanned': 0, 'locations': [], 'active': []})
         row['qty'] += item['qty']
         row['stocked'] += received
@@ -50,5 +52,7 @@ def build_batches(active, archived, today=None):
         batch['shortId'] = 'TD-' + str(min(item['id'] for item in batch['items'])).zfill(3)
         batch['search'] = ' '.join([batch['name'], batch['shortId'], delivery.get('ttn', ''), delivery.get('carrierName', ''),
                                   *[row['oem'] + ' ' + row['title'] for row in batch['rows']]])
-        batch['ready'] = [item for item in batch['items'] if not item['archivedAt'] and item['acceptedQty'] > 0]
+        batch['ready'] = [item for item in batch['items'] if not item['archivedAt']
+                          and (item['acceptedQty'] > 0 or item.get('notForSale'))]
+        batch['hasReceiptOnly'] = any(item.get('notForSale') for item in batch['ready'])
     return list(batches.values())

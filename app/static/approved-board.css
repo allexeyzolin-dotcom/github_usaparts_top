@@ -133,6 +133,11 @@ body.admin-theme .board-dialog-footer{display:flex;justify-content:space-between
 body.admin-theme .board-dialog-footer small{font-size:11px;color:#667085}
 body.admin-theme .board-receive-form{border-top:1px solid #e4e7ec;padding-top:14px}
 body.admin-theme .board-checkbox{display:flex;align-items:center;gap:6px;font-size:12px}
+.transit-new-dialog input[role="switch"]{appearance:none;position:relative;width:34px;height:20px;padding:0;margin:0;border:1px solid #8993a2;border-radius:999px;background:#edf0f4;cursor:pointer}
+.transit-new-dialog input[role="switch"]::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#536075}
+.transit-new-dialog input[role="switch"]:checked{border-color:#8d670b;background:#ffcf55}
+.transit-new-dialog input[role="switch"]:checked::after{transform:translateX(14px);background:#493404}
+.transit-new-dialog input[role="switch"]:focus-visible{outline:2px solid #856613;outline-offset:2px}
 body.admin-theme .delivery-subfields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 body.admin-theme .orders-main-list.order-board-details{display:block}
 body.admin-theme .board-selection.order-card{padding:18px;margin-top:16px;overflow:visible}

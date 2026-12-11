@@ -1,5 +1,5 @@
-                  <dialog id="transit-editor-{{ order.id }}" class="cabinet-dialog" aria-label="Редагувати товар"><div class="cabinet-dialog-head"><h3>Редагувати {{ order.partNumber }}</h3><button type="button" class="btn ghost" data-cabinet-close>Закрити</button></div>
-                    <form method="post" action="{{ url_for('admin_transit_update', order_id=order.id) }}" enctype="multipart/form-data" class="stack part-form-vertical" data-transit-form data-prefill-url="{{ url_for('admin_part_prefill') }}">
+                  <dialog id="transit-editor-{{ order.id }}" class="cabinet-dialog" aria-label="Редагувати товар"><div class="cabinet-dialog-head"><h3>Редагувати {{ order.partNumber or order.title }}</h3><button type="button" class="btn ghost" data-cabinet-close>Закрити</button></div>
+                    <form method="post" action="{{ url_for('admin_transit_update', order_id=order.id) }}" enctype="multipart/form-data" class="stack part-form-vertical" {% if not order.notForSale %}data-transit-form data-prefill-url="{{ url_for('admin_part_prefill') }}"{% endif %}>
                       <label class="field-label">Короткий опис замовлення</label>
                       <input name="short_description" value="{{ order.shortDescription }}">
 
@@ -7,9 +7,9 @@
                       <textarea name="full_description">{{ order.fullDescription }}</textarea>
 
                       <label class="field-label">OEM номер</label>
-                      <input name="part_number" data-role="part-number" value="{{ order.partNumber }}" required>
+                      <input name="part_number" data-role="part-number" value="{{ order.partNumber }}" {% if not order.notForSale %}required{% endif %}>
 
-                      <div data-role="status" class="helper-note">Змініть OEM номер, якщо потрібно підвантажити іншу картку або шаблон.</div>
+                      <div data-role="status" class="helper-note">{{ 'Не для продажу' if order.notForSale else 'Змініть OEM номер, якщо потрібно підвантажити іншу картку або шаблон.' }}</div>
 
                       <div data-role="prefill-card" class="card inner-card hidden">
                         <strong data-role="prefill-title"></strong>
@@ -45,6 +45,6 @@
                     </form>
 <div class="board-dialog-footer">
   <form id="print-transit-form-{{ order.id }}" method="post" action="{{ url_for('print_transit_barcodes', order_id=order.id) }}"><input type="hidden" name="label_qty" value="{{ order.qty }}"><button type="button" class="btn ghost" onclick="promptTransitLabels({{ order.id }}, {{ order.qty }})">Етикетки позиції</button></form>
-  <form method="post" action="{{ url_for('admin_transit_delete', order_id=order.id) }}" data-part-number="{{ order.partNumber }}" onsubmit="return confirmTransitDelete(this, this.dataset.partNumber)"><input type="hidden" name="confirm_text"><button type="submit" class="btn danger">Видалити позицію</button></form>
+  <form method="post" action="{{ url_for('admin_transit_delete', order_id=order.id) }}" data-part-number="{{ order.partNumber or order.title }}" onsubmit="return confirmTransitDelete(this, this.dataset.partNumber)"><input type="hidden" name="confirm_text"><button type="submit" class="btn danger">Видалити позицію</button></form>
 </div>
 </dialog>

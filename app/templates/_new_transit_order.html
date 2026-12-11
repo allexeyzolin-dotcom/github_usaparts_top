@@ -6,7 +6,10 @@
     {{ delivery_fields(create_delivery, 'new') }}
     <section class="transit-form-section">
       <h3>Позиції замовлення</h3>
-      <label class="board-checkbox"><input type="checkbox" role="switch" name="not_for_sale" value="1"> Не для продажу</label>
+      <label class="transit-sale-option">
+        <input type="checkbox" name="not_for_sale" value="1">
+        <span class="transit-sale-button"><span class="transit-sale-check" aria-hidden="true">{{ icon('check') }}</span>Не для продажу</span>
+      </label>
       <div class="transit-position-entry">
         <label class="board-field" data-entry="oem"><span>OEM номер <span data-sale-required>*</span></span><input name="part_number" data-role="part-number" value="{{ transit_form['partNumber'] }}" placeholder="Артикул запчастини" autocomplete="off"></label>
         <label class="board-field" data-entry="title">Опис *<input name="title" data-role="title" value="{{ transit_form['title'] }}" placeholder="Підставиться з картки"></label>

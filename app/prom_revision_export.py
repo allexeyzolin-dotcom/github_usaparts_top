@@ -25,6 +25,7 @@ def register_prom_revision_export(site, revision_access, valid_token, collect_re
     @site.app.route('/admin/revision/export/prom', methods=['GET', 'POST'])
     @revision_access
     def inventory_revision_export_prom():
+        guaranteed_scope = request.args.get('scope') == 'guaranteed'
         session.setdefault('revision_token', secrets.token_urlsafe(32))
         if request.method == 'POST' and not valid_token(allow_form=True):
             return jsonify(ok=False, error='Сесію оновлено. Перезавантажте сторінку.'), 403
@@ -59,7 +60,7 @@ def register_prom_revision_export(site, revision_access, valid_token, collect_re
             except ValueError as exc:
                 error = str(exc)
                 rate, markup, overrides = Decimal('46'), Decimal('25'), {}
-            records = collect_records(db, include_zero=options['include_zero'])
+            records = collect_records(db, include_zero=options['include_zero'], guaranteed_only=guaranteed_scope)
             category_setting = db.query(site.ApiSetting).filter_by(setting_key=CATEGORY_SETTING).first()
             saved_categories = json.loads(category_setting.setting_value) if category_setting and category_setting.setting_value else {}
             stored_overrides = {str(row['id']): saved_categories[article_key(row['code'])] for row in records
@@ -107,7 +108,7 @@ def register_prom_revision_export(site, revision_access, valid_token, collect_re
                     products=ready, issues=issues, options=options, error=error, reference=reference,
                     categories=sorted(categories.items()), revision_token=session['revision_token'],
                     existing_count=len(existing_records), new_count=new_count,
-                    excluded_existing_count=excluded_existing_count))
+                    excluded_existing_count=excluded_existing_count, guaranteed_scope=guaranteed_scope))
             response.headers['Cache-Control'] = 'no-store'
             response.headers['Referrer-Policy'] = 'no-referrer'
             return response

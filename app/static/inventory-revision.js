@@ -10,6 +10,10 @@
   const saveStatus = document.getElementById('revision-save-status');
   const choice = document.getElementById('revision-choice');
   const pageCards = JSON.parse(document.getElementById('revision-page-cards').textContent);
+  const guaranteed = form.elements.guaranteed;
+  const crossFields = document.getElementById('revision-cross-offers');
+  const crossRows = document.getElementById('revision-cross-rows');
+  const guaranteedScope = root.dataset.scope === 'guaranteed';
   let controller, searchTimer, state, busy = false, choiceResolver;
   const textFields = ['part_number', 'name', 'brand', 'producer_type', 'part_condition', 'price_usd', 'barcode',
     'warehouse_name', 'location', 'description', 'youtube_url', 'cross_numbers'];
@@ -65,6 +69,48 @@
   }
   form.elements.photo_urls.addEventListener('input', previewPhotos);
 
+  function addCrossOffer(offer = {}) {
+    const row = document.createElement('div');
+    row.className = 'revision-cross-row';
+    const code = document.createElement('input');
+    code.setAttribute('aria-label', 'Крос-номер');
+    code.placeholder = 'Крос-номер';
+    code.maxLength = 255;
+    code.required = true;
+    code.value = offer.code || '';
+    const price = document.createElement('input');
+    price.setAttribute('aria-label', 'Ціна крос-номера, USD');
+    price.type = 'number';
+    price.placeholder = 'USD';
+    price.min = '0.01';
+    price.max = '9999999999.99';
+    price.step = '0.01';
+    price.required = true;
+    price.value = offer.price_usd || '';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn ghost small';
+    remove.textContent = 'Прибрати';
+    remove.addEventListener('click', () => row.remove());
+    row.append(code, price, remove);
+    crossRows.append(row);
+    return code;
+  }
+  function showCrossOffers(adjusting = false) {
+    crossFields.hidden = adjusting || !guaranteed.checked;
+    crossFields.disabled = crossFields.hidden;
+    const plain = document.getElementById('revision-plain-crosses');
+    plain.hidden = adjusting || guaranteed.checked;
+    if (!crossFields.hidden && !crossRows.children.length) {
+      form.elements.cross_numbers.value.split(/[,;\n]+/).map(value => value.trim()).filter(Boolean)
+        .forEach(code => addCrossOffer({ code }));
+    }
+  }
+  guaranteed.addEventListener('change', () => showCrossOffers());
+  document.getElementById('revision-add-cross').addEventListener('click', () => {
+    if (crossRows.children.length < 100) addCrossOffer().focus();
+  });
+
   function openEditor(data = {}, action = 'create', duplicateAction = '') {
     state = { action, target_id: action === 'create' ? null : data.id, version: data.version,
       request_id: requestId(), duplicate_action: duplicateAction };
@@ -77,10 +123,16 @@
     const increment = action === 'increment';
     const decrement = action === 'decrement';
     const adjusting = increment || decrement;
+    crossRows.replaceChildren();
+    (data.cross_offers || []).forEach(addCrossOffer);
+    guaranteed.checked = data.guaranteed || (guaranteedScope && action === 'create');
+    guaranteed.disabled = adjusting || Boolean(data.guaranteed);
     form.elements.qty.max = decrement ? String(data.qty) : '2147483647';
     editor.dataset.mode = action;
     form.querySelectorAll('.revision-fields > label').forEach(label => { label.hidden = adjusting && !label.querySelector('[name="qty"], [name="location"]'); });
     form.querySelectorAll('input, textarea').forEach(element => { element.readOnly = adjusting && !['qty', 'location'].includes(element.name); });
+    document.getElementById('revision-guaranteed-option').hidden = adjusting;
+    showCrossOffers(adjusting);
     document.getElementById('revision-photo-files').disabled = adjusting;
     const actionLabel = decrement ? 'Відняти кількість' : 'Додати кількість';
     document.getElementById('revision-editor-title').textContent = adjusting ? actionLabel : action === 'update' ? 'Редагувати картку ревізії' : 'Нова картка ревізії';
@@ -96,10 +148,16 @@
 
   async function useCard(item) {
     if (item.source === 'revision') {
+      if (guaranteedScope && !item.guaranteed) {
+        openEditor({ ...item, guaranteed: true }, 'update');
+        return;
+      }
       const answer = await ask('Товар уже є в ревізії', `${item.part_number} · ${item.name}. У картці вже ${item.qty} шт.`, [
-        { value: 'increment', label: 'Додати кількість', primary: true }, { value: 'new', label: 'Створити нову картку' }
+        { value: 'increment', label: 'Додати кількість', primary: true },
+        item.guaranteed ? { value: 'edit', label: 'Редагувати картку' } : { value: 'new', label: 'Створити нову картку' }
       ]);
       if (answer.action === 'increment') openEditor(item, 'increment');
+      if (answer.action === 'edit') openEditor(item, 'update');
       if (answer.action === 'new') openEditor({ ...item, photo_urls: [] }, 'create', 'new_card');
     } else {
       const answer = await ask('Використати дані картки?', `${item.part_number} · ${item.name}. Фактичну кількість ви вкажете окремо.`, [
@@ -131,7 +189,8 @@
     controller = new AbortController();
     searchStatus.textContent = 'Шукаємо картки…';
     try {
-      const response = await fetch(root.dataset.searchUrl + '?q=' + encodeURIComponent(query), { signal: controller.signal });
+      const params = new URLSearchParams({ q: query, scope: root.dataset.scope || '' });
+      const response = await fetch(root.dataset.searchUrl + '?' + params, { signal: controller.signal });
       if (response.redirected) throw new Error('Увійдіть у кабінет та оновіть сторінку.');
       if (!response.ok) throw new Error('Не вдалося виконати пошук. Спробуйте ще раз.');
       const data = await response.json();
@@ -197,6 +256,14 @@
     const payload = { ...state, qty: form.elements.qty.value,
       photo_urls: form.elements.photo_urls.value.split('\n').map(value => value.trim()).filter(Boolean) };
     textFields.forEach(field => { payload[field] = form.elements[field].value; });
+    if (guaranteed.checked && !crossFields.disabled) {
+      payload.guaranteed = true;
+      payload.cross_numbers = '';
+      payload.cross_offers = Array.from(crossRows.children, row => {
+        const [code, price] = row.querySelectorAll('input');
+        return { code: code.value.trim(), price_usd: price.value };
+      });
+    }
     try {
       for (;;) {
         const response = await fetch(root.dataset.saveUrl, { method: 'POST', headers: {
@@ -224,7 +291,10 @@
           destination.searchParams.set('warehouse_id', 'all');
           destination.searchParams.set('q', data.card.part_number);
           destination.searchParams.set('edit', data.card.part_number);
-        } else if (!root.dataset.products) destination.searchParams.delete('edit');
+        } else if (!root.dataset.products) {
+          destination.searchParams.delete('edit');
+          if (data.card.guaranteed) destination.searchParams.set('tab', 'guaranteed');
+        }
         window.location.assign(destination.pathname + destination.search);
         return;
       }

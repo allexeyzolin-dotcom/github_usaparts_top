@@ -74,6 +74,49 @@ class RevisionPublicationTests(unittest.TestCase):
         self.assertIn(site.public_site_base_url() + "/uploads/revision_demo.jpg", rows[0][7])
         self.assertNotIn("PRIVATE", str(rows))
 
+    def test_guaranteed_warehouse_exports_each_code_with_the_main_balance(self):
+        from app.avtopro_orders import inventory_match
+        counted = self.create(part_number="PRIMARY-7", guaranteed=True, qty="3", price_usd="20",
+                              cross_offers=[{"code": "000A", "price_usd": "13.50"},
+                                            {"code": "000B", "price_usd": "17"}])
+        self.create(part_number="REGULAR")
+        url = "/admin/revision/export/avtopro?scope=guaranteed"
+        response = self.client.get(url)
+        rows = list(csv.reader(io.StringIO(response.data.decode("utf-8-sig")), delimiter=";"))[1:]
+        self.assertEqual([row[1:4] for row in rows],
+                         [["000A", "13.50", "3"], ["000B", "17.00", "3"], ["PRIMARY-7", "20.00", "3"]])
+        part = self.publication(counted["id"])
+        with self.sessions.begin() as db:
+            self.assertEqual(db.get(site.Warehouse, part["warehouse_id"]).name,
+                             "Ревізія Склад гарантованої наявності")
+            self.assertEqual(inventory_match(site, db, {"partNumber": "000A", "brand": "VAG"}), part["id"])
+            self.assertEqual(inventory_match(site, db, {"partNumber": "000B", "brand": "VAG"}), part["id"])
+            db.get(site.Part, part["id"]).qty = 2
+            site.set_setting(db, site.avtopro_feed_setting(part["warehouse_id"]), "test-guaranteed-feed")
+        response = self.client.get(f'/feeds/avtopro/{part["warehouse_id"]}/test-guaranteed-feed/prices.csv')
+        rows = list(csv.reader(io.StringIO(response.data.decode("utf-8-sig")), delimiter=";"))
+        self.assertEqual([row[1:4] for row in rows],
+                         [["000A", "13.50", "2"], ["000B", "17.00", "2"], ["PRIMARY-7", "20.00", "2"]])
+        with self.sessions() as db:
+            self.assertEqual(db.get(site.RevisionPart, counted["id"]).qty, 2)
+            self.assertEqual(db.query(site.Part).filter_by(warehouse_id=part["warehouse_id"]).count(), 1)
+        page = self.client.get("/admin/revision?tab=guaranteed")
+        self.assertIn("000A", page.text)
+        self.assertNotIn("REGULAR", page.text)
+
+    def test_guaranteed_cross_number_cannot_use_a_second_stock_pool(self):
+        counted = self.create(part_number="PRIMARY-8", guaranteed=True,
+                              cross_offers=[{"code": "CROSS-8", "price_usd": "13.50"}])
+        response = self.save(part_number="CROSS 8", duplicate_action="new_card")
+        self.assertEqual(response.status_code, 409)
+        response = self.save(part_number="OTHER", guaranteed=True,
+                             cross_offers=[{"code": "cross 8", "price_usd": "50"}])
+        self.assertEqual(response.status_code, 409)
+        invalid_price = self.save(counted, target_id=counted["id"], action="update",
+                                  cross_offers=[{"code": "CROSS-8", "price_usd": "0"}])
+        self.assertEqual(invalid_price.status_code, 409)
+        self.assertEqual(self.publication(counted["id"])["qty"], 2)
+
     def test_invalid_cards_show_specific_issues_before_any_partial_download(self):
         first = self.create(part_number="DUP", price_usd="12.50")
         self.create(part_number="DUP", price_usd="12.50", duplicate_action="new_card", qty="3")

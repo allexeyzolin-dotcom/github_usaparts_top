@@ -31,13 +31,24 @@ def new_product_external_id(code):
     return 'revision-' + hashlib.sha256(key(code).encode()).hexdigest()[:24]
 
 
+def linked_sku_matches(record, sku):
+    if not record.get('exact_sku'):
+        return True
+    if record.get('cross_offer'):
+        return sku == key(record['code'])
+    return sku not in {key(code) for code in record.get('cross_numbers', [])}
+
+
 def partition_new_records(records, references, links):
     """Split counted cards using known Prom identities, including hidden/unavailable listings."""
     reference_index = {}
     for ref in references:
         for code in ref.get('codes', []):
             reference_index.setdefault(key(code), []).append(ref)
-    linked_parts = {link['part_id'] for link in links if link.get('part_id') is not None}
+    linked_parts = {}
+    for link in links:
+        if link.get('part_id') is not None:
+            linked_parts.setdefault(link['part_id'], set()).add(key(link.get('sku')))
     linked_codes = {key(link.get('sku')) for link in links} - {''}
     external_ids = {str(row['external_id']) for row in [*references, *links] if row.get('external_id')}
     groups, existing_groups = {}, set()
@@ -47,7 +58,7 @@ def partition_new_records(records, references, links):
         groups.setdefault(group, []).append(record)
         matching = [ref for ref in reference_index.get(code, [])
                     if not brand or not key(ref.get('brand')) or key(ref.get('brand')) == brand]
-        if (matching or record.get('part_id') in linked_parts or code in linked_codes
+        if (matching or any(linked_sku_matches(record, sku) for sku in linked_parts.get(record.get('part_id'), ())) or code in linked_codes
                 or new_product_external_id(record['code']) in external_ids):
             existing_groups.add(group)
     new, existing = [], []
@@ -240,6 +251,10 @@ def prepare_products(records, references, links, rate, markup, category_override
     products = []
     for identity, cards in groups.items():
         item = cards[0].copy()
+        if len(cards) > 1 and any(card.get('shared_stock') for card in cards):
+            issues.extend({**card, 'error': 'Один артикул має кілька складських карток, зокрема картку зі спільним залишком.'}
+                          for card in cards)
+            continue
         if len({card['price_uah'] for card in cards}) > 1:
             issues.extend({**card, 'error': 'Різні ціни карток того самого артикула й виробника.'} for card in cards)
             continue
@@ -262,7 +277,7 @@ def prepare_products(records, references, links, rate, markup, category_override
         reference = matching[0] if matching else None
         item['brand'] = item['brand'] or (reference.get('brand', '') if reference else '')
         part_ids = {card.get('part_id') for card in cards} - {None}
-        mapped = [link for link in links if link.get('part_id') in part_ids]
+        mapped = [link for link in links if link.get('part_id') in part_ids and linked_sku_matches(item, key(link.get('sku')))]
         if not mapped:
             candidate_codes = {key(item['code'])} | ({key(reference.get('sku'))} if reference else set())
             mapped = [link for link in links if key(link.get('sku')) in candidate_codes]

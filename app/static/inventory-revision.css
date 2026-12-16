@@ -70,6 +70,14 @@ dialog.revision-dialog{width:min(740px,calc(100% - 24px));max-height:90dvh;overf
 .revision-dialog .helper-note{color:#64748b;margin:12px 0 18px}
 .revision-fields{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .revision-fields>[hidden]{display:none!important}
+.revision-fields label.revision-check{display:flex;align-items:center;gap:8px}
+.revision-fields .revision-check input{width:auto}
+#revision-cross-offers{border:1px solid #dce4ee;border-radius:12px;margin:0;padding:12px;min-width:0}
+#revision-cross-offers legend{font-weight:700;padding-inline:4px}
+#revision-cross-offers .helper-note{margin:0 0 12px}
+.revision-cross-row{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) auto;gap:8px;align-items:center;margin-bottom:8px}
+.revision-cross-row input{width:100%}
+.revision-cross-prices{display:flex;flex-wrap:wrap;gap:6px 12px;list-style:none;margin:8px 0 0;padding:0;font-size:13px}
 .revision-dialog[data-mode="increment"] .revision-fields{grid-template-columns:1fr}
 .revision-fields label{display:grid;gap:6px;font-size:12px;font-weight:600;min-width:0}
 .revision-fields input,.revision-fields textarea{background:#f8fafc;color:#152234;border:1px solid #dce4ee;font:inherit;font-size:14px;min-width:0}

@@ -10685,7 +10685,7 @@ def admin_parts():
             parts_delete_csrf=session.setdefault("parts_delete_csrf", secrets.token_urlsafe(32)),
             revision_cards=revision_cards,
             revision_token=session.setdefault("revision_token", secrets.token_urlsafe(32)),
-            revision_warehouse_id=revision_warehouse_setting(db),
+            revision_warehouse_ids={revision_warehouse_setting(db), revision_warehouse_setting(db, True)},
         )
     finally:
         db.close()
@@ -10829,6 +10829,7 @@ def delete_master_card_everywhere(db, part_number: str, *, include_revision=Fals
         db.query(Part).filter(Part.id.in_(part_ids)).delete(synchronize_session=False)
     if revision_ids:
         db.query(RevisionPublication).filter(RevisionPublication.revision_id.in_(revision_ids)).delete(synchronize_session=False)
+        db.query(RevisionCrossOffer).filter(RevisionCrossOffer.revision_id.in_(revision_ids)).delete(synchronize_session=False)
         db.query(RevisionPart).filter(RevisionPart.id.in_(revision_ids)).delete(synchronize_session=False)
     if templates:
         clear_template_relationships(db, [template.id for template in templates])
@@ -11727,7 +11728,7 @@ def admin_part_autosave():
                 return default
 
         warehouse_value = normalize_text(request.form.get("warehouse_id") or "all").strip().lower()
-        if warehouse_value and warehouse_value == revision_warehouse_setting(db):
+        if warehouse_value and warehouse_value in {revision_warehouse_setting(db), revision_warehouse_setting(db, True)}:
             return jsonify(ok=False, error="revision_edit", message="Редагуйте залишок кнопками картки ревізії."), 409
         raw_name = request.form.get("name")
         raw_description = request.form.get("description")
@@ -11917,7 +11918,7 @@ def create_part():
         warehouse = None
         warehouse_id = None
         if warehouse_value and warehouse_value != "all":
-            if warehouse_value == revision_warehouse_setting(db):
+            if warehouse_value in {revision_warehouse_setting(db), revision_warehouse_setting(db, True)}:
                 flash("Скористайтесь кнопкою «Додати в ревізію» у картці товару.", "error")
                 return redirect(url_for("admin_parts", warehouse_id="all"))
             warehouse_id = int(warehouse_value)
@@ -14213,7 +14214,7 @@ def export_warehouse(warehouse_id):
         )
         if request.args.get("format") == "avtopro":
             available = parts.filter(Part.in_stock == True, Part.qty > 0).all()
-            records = avtopro_stock_records(available, include_photos=True)
+            records = avtopro_stock_records(db, available, include_photos=True)
             try:
                 payload, _ = build_download_csv(records)
             except FeedError as error:
@@ -15585,9 +15586,10 @@ def admin_avtopro_feeds():
         db.close()
 
 
-def avtopro_stock_records(parts, *, include_photos):
+def avtopro_stock_records(db, parts, *, include_photos):
     # Use the warehouse price and public title in both kinds of Avtopro files.
-    return [{
+    records = [{
+        "part_id": part.id,
         "brand": part.brand_export or part.brand,
         "code": part.part_number_export or part.part_number,
         "price": part.price_usd,
@@ -15599,6 +15601,12 @@ def avtopro_stock_records(parts, *, include_photos):
         "name": part.name,
         "photos": [absolute_public_url(url) for url in parse_media_urls(part.photo_urls)] if include_photos else [],
     } for part in parts]
+    if not records:
+        return records
+    shared = dict(db.query(RevisionPublication.part_id, RevisionPart).join(
+        RevisionPart, RevisionPart.id == RevisionPublication.revision_id).filter(RevisionPart.guaranteed.is_(True)))
+    return [offer for record in records for offer in
+            (expand_revision_offers(shared[record["part_id"]], record) if record["part_id"] in shared else [record])]
 
 
 @app.route("/feeds/avtopro/<int:warehouse_id>/<token>/prices.csv")
@@ -15615,7 +15623,7 @@ def avtopro_price_feed(warehouse_id, token):
             query = query.filter(Part.warehouse_id == warehouse_id)
         parts = query.order_by(Part.id).all()
         options = avtopro_feed_options(get_api_settings_map(db), warehouse_id)
-        records = avtopro_stock_records(parts, include_photos=options["include_photos"])
+        records = avtopro_stock_records(db, parts, include_photos=options["include_photos"])
         try:
             payload, count = build_price_csv(records, **options, price_policy="highest" if warehouse_id == 0 else "strict")
         except FeedError as error:

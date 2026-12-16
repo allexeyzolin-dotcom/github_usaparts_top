@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from datetime import datetime, timedelta
 from decimal import Decimal
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -133,6 +134,41 @@ class MarketplaceTests(unittest.TestCase):
             self.assertEqual(db.query(mp.MODELS.ProductChange).count(), 0)
         self.assertEqual(self.fake.writes, [(str(self.remote["id"]), 5)])
         self.assertEqual(self.fake.price_writes, [(str(self.remote["id"]), Decimal("498.00"))])
+
+    def test_prom_alias_and_main_share_stock_but_price_changes_target_the_offer(self):
+        self.login()
+        with self.client.session_transaction() as session:
+            session["revision_token"] = "test-revision"
+        def save(data, **values):
+            return self.client.post("/admin/revision/save", headers={"X-Revision-Token": "test-revision"},
+                                    json={**data, "request_id": str(uuid4()), **values})
+
+        created = save({"guaranteed": True, "part_number": "OEM-01", "name": "Запчастина", "brand": "VAG",
+                        "price_usd": "10", "qty": "3", "location": "A1",
+                        "cross_offers": [{"code": "CROSS-01", "price_usd": "20"}]})
+        self.assertEqual(created.status_code, 200, created.text)
+        card = created.json["card"]
+        alias_id = str(self.remote["id"] + 1)
+        self.fake.products[alias_id] = {**self.remote, "id": int(alias_id), "sku": "CROSS-01", "price": 830}
+        with self.sessions() as db:
+            mp.catalog(db, self.fake, datetime.utcnow(), full=True)
+            links = db.query(mp.MODELS.Link).all()
+            self.assertEqual({link.part_id for link in links}, {1})
+        updated = save(card, action="update", target_id=card["id"], qty="2", price_usd="15",
+                       cross_offers=[{"code": "CROSS-01", "price_usd": "25"}])
+        self.assertEqual(updated.status_code, 200, updated.text)
+        with self.sessions() as db:
+            self.assertEqual(mp.sync_product_changes(db, self.fake, datetime.utcnow()), 2)
+        self.assertEqual(self.fake.writes, [(str(self.remote["id"]), 2), (alias_id, 2)])
+        self.assertEqual(self.fake.price_writes,
+                         [(str(self.remote["id"]), Decimal("622.50")), (alias_id, Decimal("1037.50"))])
+        card = updated.json["card"]
+        removed = save(card, action="update", target_id=card["id"], cross_offers=[])
+        self.assertEqual(removed.status_code, 200, removed.text)
+        with self.sessions() as db:
+            self.assertEqual(mp.sync_product_changes(db, self.fake, datetime.utcnow()), 1)
+        self.assertEqual(self.fake.writes[-1], (alias_id, 0))
+        self.assertEqual(self.part_qty(), 2)
 
     def test_price_conflict_does_not_block_stock(self):
         with self.sessions.begin() as db:

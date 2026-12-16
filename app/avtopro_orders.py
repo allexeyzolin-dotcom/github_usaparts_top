@@ -123,6 +123,15 @@ def inventory_match(site, db, item):
     if item["brand"]:
         brand = item["brand"].casefold()
         matches = [p for p in matches if (p.brand or p.brand_export or "").strip().casefold() == brand]
+    if not matches:
+        from .inventory_revision import number_key
+        part = (db.query(site.Part)
+                .join(site.RevisionPublication, site.RevisionPublication.part_id == site.Part.id)
+                .join(site.RevisionCrossOffer, site.RevisionCrossOffer.revision_id == site.RevisionPublication.revision_id)
+                .filter(site.RevisionCrossOffer.code_key == number_key(item["partNumber"]),
+                        site.Part.is_deleted.is_(False)).one_or_none())
+        if part and (not item["brand"] or (part.brand_export or part.brand or "").strip().casefold() == brand):
+            return part.id
     return matches[0].id if len(matches) == 1 else None
 
 

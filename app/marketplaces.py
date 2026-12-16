@@ -20,6 +20,7 @@ from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Numeric, 
 
 from . import order_tracking
 from .prom_api import PromClient, PromError, money, quantity, sku_key, utc_date
+from .inventory_revision import number_key
 
 SITE = None
 MODELS = None
@@ -94,28 +95,57 @@ def available(part):
     return max(int(part.qty or 0), 0) if part and part.in_stock and not part.is_deleted else 0
 
 
-def queue_product_change(db, part, *, before_qty, before_price=None, deleted=False):
-    qty_changed = deleted or before_qty != available(part)
-    price_changed = not deleted and before_price is not None and money(before_price) != money(part.price_usd)
-    if not qty_changed and not price_changed:
+def cross_skus(db, part_id):
+    return {sku_key(code) for (code,) in db.query(SITE.RevisionCrossOffer.code).join(
+        SITE.RevisionPublication, SITE.RevisionPublication.revision_id == SITE.RevisionCrossOffer.revision_id
+    ).filter(SITE.RevisionPublication.part_id == part_id)}
+
+
+def can_map_stock(db, part_id, remote_id, sku):
+    linked = {sku_key(code) for (code,) in db.query(MODELS.Link.sku).filter(
+        MODELS.Link.part_id == part_id, MODELS.Link.remote_id != remote_id)}
+    if not linked:
+        return True
+    aliases = cross_skus(db, part_id)
+    key = sku_key(sku)
+    return key not in linked and (key in aliases or linked <= aliases)
+
+
+def queue_product_change(db, part, *, before_qty, before_price=None, deleted=False, cross_prices=None):
+    qty_changed = before_qty != available(part)
+    price_changed = before_price is not None and money(before_price) != money(part.price_usd)
+    if not (deleted or qty_changed or price_changed or (cross_prices and cross_prices[0] != cross_prices[1])):
         return
     links = db.query(MODELS.Link).filter_by(part_id=part.id).order_by(MODELS.Link.id).with_for_update().all()
+    previous_cross, current_cross = cross_prices or ({}, {})
     for link in links:
+        key = number_key(link.sku)
+        cross = key in previous_cross or key in current_cross
+        retired = not deleted and key in previous_cross and key not in current_cross
+        removing = deleted or retired
+        old_price = previous_cross.get(key) if cross else before_price
+        new_price = current_cross.get(key) if cross else part.price_usd
+        price_changed = not removing and old_price is not None and money(old_price) != money(new_price)
+        if not (removing or qty_changed or price_changed):
+            continue
         entry = db.get(MODELS.ProductChange, link.id)
         if entry is None:
             entry = MODELS.ProductChange(link_id=link.id, part_id=part.id, sku=link.sku)
             db.add(entry)
         entry.part_id = part.id
-        entry.deleted = deleted
-        if qty_changed and entry.previous_qty is None:
+        entry.deleted = removing
+        if (qty_changed or removing) and entry.previous_qty is None:
             entry.previous_qty = int(before_qty or 0)
-        if deleted:
+        if removing:
             entry.previous_price = entry.previous_usd = entry.price_usd = entry.attempted_price = None
         elif price_changed:
             if entry.price_usd is None:
                 entry.previous_price = link.price
-                entry.previous_usd = money(before_price)
-            entry.price_usd = money(part.price_usd)
+                entry.previous_usd = money(old_price)
+            entry.price_usd = money(new_price)
+        if retired:
+            link.part_id, link.stock_ready, link.synced_qty = None, False, None
+            link.issue = "Крос-номер прибрано з картки"
         entry.attempts = 0
         entry.next_attempt_at = datetime.utcnow()
 
@@ -270,23 +300,37 @@ def catalog(db, client, end, full=False):
         link.updated_at = datetime.utcnow()
     db.flush()
     candidates = defaultdict(list)
-    for part in db.query(SITE.Part).filter_by(is_deleted=False).all():
+    parts = {part.id: part for part in db.query(SITE.Part).filter_by(is_deleted=False)}
+    for part in parts.values():
         for key in {sku_key(part.part_number), sku_key(part.part_number_export)} - {""}:
             candidates[key].append(part)
+    cross_keys = set()
+    for part_id, code in db.query(SITE.RevisionPublication.part_id, SITE.RevisionCrossOffer.code).join(
+            SITE.RevisionCrossOffer, SITE.RevisionCrossOffer.revision_id == SITE.RevisionPublication.revision_id):
+        if part_id in parts:
+            key = sku_key(code)
+            candidates[key].append(parts[part_id])
+            cross_keys.add((part_id, key))
     links = db.query(MODELS.Link).all()
     retiring = {key for key, in db.query(MODELS.ProductChange.link_id).filter_by(deleted=True)}
     sku_counts = defaultdict(int)
     assigned = {link.part_id for link in links if link.part_id}
+    assigned_primary = {link.part_id for link in links if link.part_id and
+                        (link.part_id, sku_key(link.sku)) not in cross_keys}
     for link in links:
         sku_counts[sku_key(link.sku)] += 1
     matched = 0
     for link in links:
         key = sku_key(link.sku)
         options = candidates.get(key, [])
-        if not link.part_id and link.id not in retiring and len(options) == 1 and sku_counts[key] == 1 and options[0].id not in assigned:
+        if not link.part_id and link.id not in retiring and len(options) == 1 and sku_counts[key] == 1:
             part = options[0]
+            cross = (part.id, key) in cross_keys
+            if not cross and part.id in assigned_primary:
+                continue
             link.part_id = part.id
-            assigned.add(part.id)
+            if not cross:
+                assigned_primary.add(part.id)
             matched += 1
             if link.remote_qty is not None and available(part) == link.remote_qty:
                 link.synced_qty = link.remote_qty
@@ -742,18 +786,23 @@ def sync_part_stock(part_id, *, expected_before=None):
             if setting(db, "prom_connected") != "1" or setting(db, "prom_stock", "1") != "1":
                 return pending("очікує увімкнення обміну залишками з Prom")
             links = db.query(MODELS.Link).filter_by(part_id=part_id).all()
-            if len(links) != 1:
+            if not links:
                 return pending("потрібне однозначне зіставлення товару у розділі Маркетплейси")
             part = db.query(SITE.Part).filter_by(id=part_id, is_deleted=False).with_for_update().one_or_none()
             if not part:
                 return pending("товар видалено зі складу; перевірте відповідник")
             client = PromClient(token(db))
-            link = links[0]
-            if not link.stock_ready:
+            aliases = cross_skus(db, part_id)
+            if len(links) > 1 and (not aliases or len([link for link in links if sku_key(link.sku) not in aliases]) > 1
+                                   or len({sku_key(link.sku) for link in links}) != len(links)):
+                return pending("потрібне однозначне зіставлення товару у розділі Маркетплейси")
+            for link in links:
+                if link.stock_ready:
+                    continue
                 remote = client.product(link.remote_id)
                 remote_qty = quantity(remote["quantity_in_stock"]) if remote.get("quantity_in_stock") is not None else None
                 key = sku_key(remote.get("sku"))
-                matches = key and key in {sku_key(part.part_number), sku_key(part.part_number_export)}
+                matches = key == sku_key(link.sku) and key in aliases | {sku_key(part.part_number), sku_key(part.part_number_export)}
                 if (not matches or remote_qty not in {expected_before, available(part)} or
                         remote_qty is None or remote.get("status") != "on_display"):
                     return pending("початкові залишки або артикул не збігаються; звірте товар у Маркетплейсах")
@@ -762,19 +811,20 @@ def sync_part_stock(part_id, *, expected_before=None):
                 db.commit()
             sync_stock(db, client, part_id=part_id)
             db.refresh(part)
-            db.refresh(link)
-            if link.issue:
-                return pending(link.issue)
-            confirmed = client.product(link.remote_id)
             target = available(part)
-            if (confirmed.get("quantity_in_stock") is None or
-                    quantity(confirmed["quantity_in_stock"]) != target or
-                    confirmed.get("presence") != ("available" if target else "not_available")):
-                link.remote_qty = quantity(confirmed["quantity_in_stock"]) if confirmed.get("quantity_in_stock") is not None else None
-                link.presence = str(confirmed.get("presence") or "")
-                link.issue = "Prom ще не підтвердив поточний залишок"
-                db.commit()
-                return pending(link.issue)
+            for link in links:
+                db.refresh(link)
+                if link.issue:
+                    return pending(link.issue)
+                confirmed = client.product(link.remote_id)
+                if (confirmed.get("quantity_in_stock") is None or
+                        quantity(confirmed["quantity_in_stock"]) != target or
+                        confirmed.get("presence") != ("available" if target else "not_available")):
+                    link.remote_qty = quantity(confirmed["quantity_in_stock"]) if confirmed.get("quantity_in_stock") is not None else None
+                    link.presence = str(confirmed.get("presence") or "")
+                    link.issue = "Prom ще не підтвердив поточний залишок"
+                    db.commit()
+                    return pending(link.issue)
             return {"status": "confirmed", "message": f"підтверджено {target} шт."}
     except PromError as error:
         return pending(str(error))
@@ -1112,7 +1162,7 @@ def install(app, site):
                         part = db.get(site.Part, request.form.get("part_id", type=int))
                         if not link or not part or part.is_deleted:
                             raise PromError("Оберіть товар зі складу")
-                        if db.query(Link.id).filter(Link.part_id == part.id, Link.id != link.id).first():
+                        if not can_map_stock(db, part.id, link.remote_id, link.sku):
                             raise PromError("Ця складська позиція вже прив'язана до іншої картки Prom")
                         if link.part_id and db.query(site.OrderItem.id).join(site.Order).filter(
                                 site.Order.external_source == "prom", site.Order.stock_reserved == True,
@@ -1282,7 +1332,7 @@ def install(app, site):
                     if (previous and not previous.is_deleted) or db.query(site.OrderItem.id).join(site.Order).filter(
                             site.OrderItem.part_id == link.part_id, site.Order.stock_reserved.is_(True)).first():
                         raise PromError("Для цього товару Prom уже збережено складську відповідність.")
-                if db.query(Link.id).filter(Link.part_id == part.id, Link.remote_id != remote_id).first():
+                if not can_map_stock(db, part.id, remote_id, link.sku if link else product.get("sku")):
                     raise PromError("Ця складська позиція вже зіставлена з іншою карткою Prom.")
                 if link is None:
                     link = Link(remote_id=remote_id, sku=str(product.get("sku") or "")[:255],

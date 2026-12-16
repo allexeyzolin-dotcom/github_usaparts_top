@@ -80,6 +80,22 @@ class PromExportTests(unittest.TestCase):
             self.assertEqual([node.get('name') for node in workbook.findall(f'{{{NS}}}sheets/{{{NS}}}sheet')],
                              ['Export Products Sheet', 'Export Groups Sheet'])
 
+    def test_guaranteed_alias_uses_own_price_and_prom_identity(self):
+        card = self.create(part_number="MAIN-7", guaranteed=True, price_usd="20",
+                           cross_offers=[{"code": "CROSS-7", "price_usd": "10"}])
+        with self.sessions.begin() as db:
+            part_id = db.get(site.RevisionPublication, card["id"]).part_id
+            db.add(site.marketplace_models.Link(part_id=part_id, remote_id="1234000", sku="MAIN-7",
+                                                external_id="existing-main"))
+        response = self.download()
+        values = cells(response.data)
+        self.assertEqual((values["A2"][0], values["I2"][0], values["N2"][0]), ("MAIN-7", "1150.00", "2"))
+        self.assertEqual((values["A3"][0], values["I3"][0], values["N3"][0]), ("CROSS-7", "575.00", "2"))
+        self.assertEqual(values["S3"][0], new_product_external_id("CROSS-7"))
+        values = cells(self.download(only_new="1").data)
+        self.assertEqual(values["A2"][0], "CROSS-7")
+        self.assertNotIn("A3", values)
+
     def test_existing_prom_id_and_internal_sku_are_reused(self):
         card = self.create()
         with self.sessions.begin() as db:

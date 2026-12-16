@@ -16,8 +16,9 @@ from zoneinfo import ZoneInfo
 from PIL import Image, UnidentifiedImageError
 
 from flask import g, jsonify, render_template, request, session, Response
-from sqlalchemy import Column, DateTime, Integer, Numeric, String, Text, desc, func, inspect, or_, text, select
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Text, desc, func, inspect, or_, text, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import relationship
 
 from .avtopro_feed import build_download_csv, review_download_records
 
@@ -37,6 +38,8 @@ def migrate_revision_condition(engine):
         columns = {column["name"] for column in inspect(connection).get_columns("revision_parts")}
         if "avtopro_flag_1" not in columns:
             connection.exec_driver_sql("ALTER TABLE revision_parts ADD COLUMN avtopro_flag_1 VARCHAR(32) NOT NULL DEFAULT ''")
+        if "guaranteed" not in columns:
+            connection.exec_driver_sql("ALTER TABLE revision_parts ADD COLUMN guaranteed BOOLEAN NOT NULL DEFAULT FALSE")
 
 
 def register_inventory_revision(site):
@@ -61,12 +64,23 @@ def register_inventory_revision(site):
         photo_urls = Column(Text, nullable=False, default="[]")
         youtube_url = Column(String(500), nullable=False, default="")
         cross_numbers = Column(Text, nullable=False, default="")
+        guaranteed = Column(Boolean, nullable=False, default=False, server_default=text("FALSE"))
+        cross_offers = relationship("RevisionCrossOffer", lazy="selectin", order_by="RevisionCrossOffer.id",
+                                    cascade="all, delete-orphan")
         verified_at = Column(DateTime, nullable=False, default=datetime.utcnow)
         created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
         version = Column(Integer, nullable=False, default=1)
         created_by = Column(String(100), nullable=False, default="Сайт")
         updated_by = Column(String(100), nullable=False, default="Сайт")
         created_via = Column(String(16), nullable=False, default="website")
+
+    class RevisionCrossOffer(site.Base):
+        __tablename__ = "revision_cross_offers"
+        id = Column(Integer, primary_key=True)
+        revision_id = Column(Integer, ForeignKey("revision_parts.id", ondelete="CASCADE"), index=True, nullable=False)
+        code = Column(String(255), nullable=False)
+        code_key = Column(String(255), nullable=False, unique=True)
+        price_usd = Column(Numeric(12, 2), nullable=False)
 
     class RevisionOperation(site.Base):
         """A committed request can be retried without counting the same units twice."""
@@ -100,6 +114,9 @@ def register_inventory_revision(site):
             "youtube_url": row.youtube_url,
             "cross_numbers": (row.cross_numbers if source == "revision" else
                               "\n".join(site.template_cross_numbers(row)) if source == "template" else ""),
+            "guaranteed": source == "revision" and bool(row.guaranteed),
+            "cross_offers": [{"code": offer.code, "price_usd": str(offer.price_usd)} for offer in row.cross_offers]
+                            if source == "revision" and row.guaranteed else [],
             "verified_at": row.verified_at.isoformat() + "Z" if source == "revision" else "",
             "verified_label": row.verified_at.replace(tzinfo=timezone.utc).astimezone(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M") if source == "revision" else "",
             "version": row.version if source == "revision" else None,
@@ -174,10 +191,72 @@ def register_inventory_revision(site):
                 "price": row.price_usd, "qty": row.qty, "in_stock": row.qty > 0, "deleted": False,
                 "used": site.part_condition_code(row) == "USED", "name": row.name}
 
+    def expand_offers(row, record):
+        if not row.guaranteed:
+            return [record]
+        master = {**record, "exact_sku": True, "shared_stock": True, "revision_id": row.id}
+        return [master, *[{**master, "id": f"cross-{offer.id}", "code": offer.code,
+                           "price": offer.price_usd, "cross_numbers": [row.part_number], "cross_offer": True}
+                          for offer in row.cross_offers]]
+
+    def offer_prices(row):
+        return {offer.code_key: offer.price_usd for offer in row.cross_offers} if row else {}
+
+    def priced_cross_numbers(payload):
+        if not isinstance(payload, list) or len(payload) > 100:
+            raise ValueError("Можна додати до 100 крос-номерів.")
+        result = {}
+        for entry in payload:
+            if not isinstance(entry, dict) or not isinstance(entry.get("code"), str):
+                raise ValueError("Вкажіть крос-номер і його ціну.")
+            code = unicodedata.normalize("NFKC", entry["code"].strip()).upper()
+            key = number_key(code)
+            if not key or len(code) > 255 or any(char in code for char in "\r\n\t"):
+                raise ValueError("Вкажіть коректний крос-номер до 255 символів.")
+            if key in result:
+                raise ValueError(f"Крос-номер {code} додано двічі.")
+            try:
+                price = Decimal(str(entry.get("price_usd", "")).strip().replace(",", "."))
+                if not price.is_finite() or not 0 < price <= Decimal("9999999999.99") or price.as_tuple().exponent < -2:
+                    raise InvalidOperation
+            except InvalidOperation:
+                raise ValueError(f"Вкажіть ціну для {code} у USD, більшу за нуль, із точністю до сотих.") from None
+            result[key] = (code, price)
+        return result
+
+    def check_offer_codes(db, target, main_key, changes, guaranteed):
+        current_id = target.id if target else 0
+        affected = set(changes) | {main_key}
+        if main_key in changes:
+            raise ValueError("Основний номер уже має власну ціну. Приберіть його зі списку крос-номерів.")
+        conflicting_offer = db.query(RevisionCrossOffer).filter(RevisionCrossOffer.code_key.in_(affected),
+                                                                RevisionCrossOffer.revision_id != current_id).first()
+        if conflicting_offer:
+            raise ValueError(f"Номер {conflicting_offer.code} уже належить іншій картці гарантованої наявності.")
+        main_keys = affected if guaranteed else set(changes)
+        conflicting_card = db.query(RevisionPart).filter(RevisionPart.part_key.in_(main_keys or {main_key}),
+                                                         RevisionPart.id != current_id)
+        if not main_keys:
+            conflicting_card = conflicting_card.filter(RevisionPart.guaranteed.is_(True))
+        row = conflicting_card.first()
+        if row:
+            raise ValueError(f"Номер {row.part_number} уже є основним в іншій картці ревізії.")
+        if changes:
+            clash = next((code for (code,) in db.query(site.Part.part_number).filter(
+                site.Part.is_deleted.is_(False), site.Part.qty > 0)
+                          if number_key(code) in changes), None)
+            if clash:
+                raise ValueError(f"Номер {clash} уже має власний складський залишок. Спочатку звірте ці позиції.")
+
     def revision_quality_issues(db):
         rows = db.query(RevisionPart).order_by(desc(RevisionPart.verified_at), desc(RevisionPart.id)).all()
-        _, blocked = review_download_records(revision_price_fields(row) for row in rows if row.qty > 0)
-        export_errors = {item["id"]: item["error"] for item in blocked}
+        _, blocked = review_download_records(offer for row in rows if row.qty > 0
+                                             for offer in expand_offers(row, revision_price_fields(row)))
+        export_errors = {}
+        for item in blocked:
+            identifier = item.get("revision_id", item["id"])
+            message = item["error"] if item["id"] == identifier else f'{item["code"]} · {item["error"]}'
+            export_errors.setdefault(identifier, []).append(message)
         missing_fields = {
             "part_number": "Не вказано артикул товару.",
             "brand": "Не вказано виробника товару.",
@@ -193,11 +272,11 @@ def register_inventory_revision(site):
                 notes.append("Ціна має бути більшою за 0 USD.")
             if not photos(row.photo_urls):
                 notes.append("Немає фото.")
-            export_error = export_errors.get(row.id, "")
-            if export_error and export_error not in notes and not (invalid_price and export_error.startswith("Некоректна ціна")):
-                notes.insert(0, export_error)
+            errors = export_errors.get(row.id, [])
+            notes[:0] = [message for message in errors if message not in notes and
+                         not (invalid_price and message.startswith("Некоректна ціна"))]
             if notes:
-                result.append((row, notes, bool(export_error)))
+                result.append((row, notes, bool(errors)))
         return sorted(result, key=lambda item: not item[2])
 
     @site.app.route("/admin/revision")
@@ -218,6 +297,7 @@ def register_inventory_revision(site):
         session.setdefault("revision_token", secrets.token_urlsafe(32))
         with site.SessionLocal() as db:
             issues_tab = request.args.get("tab") == "issues"
+            guaranteed_tab = request.args.get("tab") == "guaranteed"
             export_filter = request.args.get("filter") == "avtopro"
             page = max(request.args.get("page", 1, type=int) or 1, 1)
             if issues_tab:
@@ -233,7 +313,10 @@ def register_inventory_revision(site):
                                        export_filter=export_filter, is_mobile_revision=mobile,
                                        revision_token=session["revision_token"],
                                        revision_actor=session.get("revision_mobile_user") or "Сайт")
-            total, units, verified_value = db.query(
+            stock_scope = db.query(RevisionPart)
+            if guaranteed_tab:
+                stock_scope = stock_scope.filter(RevisionPart.guaranteed.is_(True))
+            total, units, verified_value = stock_scope.with_entities(
                 func.count(RevisionPart.id),
                 func.coalesce(func.sum(RevisionPart.qty), 0),
                 func.coalesce(func.sum(RevisionPart.price_usd * RevisionPart.qty), 0),
@@ -255,17 +338,18 @@ def register_inventory_revision(site):
             page = min(page, pages)
             edit_id = request.args.get("edit", type=int)
             editing = db.get(RevisionPart, edit_id) if edit_id else None
-            if editing:
-                preceding = db.query(RevisionPart).filter(or_(RevisionPart.verified_at > editing.verified_at,
+            if editing and (not guaranteed_tab or editing.guaranteed):
+                preceding = stock_scope.filter(or_(RevisionPart.verified_at > editing.verified_at,
                     (RevisionPart.verified_at == editing.verified_at) & (RevisionPart.id > editing.id))).count()
                 page = preceding // 50 + 1
-            rows = db.query(RevisionPart).order_by(desc(RevisionPart.verified_at), desc(RevisionPart.id)).offset((page - 1) * 50).limit(50).all()
+            rows = stock_scope.order_by(desc(RevisionPart.verified_at), desc(RevisionPart.id)).offset((page - 1) * 50).limit(50).all()
             return render_template("admin_inventory_revision.html", cards=[card(row) for row in rows],
                                    total=total, units=units, verified_value=verified_value,
                                    site_value_usd=site_value_usd, site_value_uah=site_value_uah,
                                    page=page, pages=pages,
                                    news=db.query(site.NewsFeed).order_by(desc(site.NewsFeed.created_at)).limit(12).all(),
                                    revision_token=session["revision_token"], is_mobile_revision=mobile,
+                                   guaranteed_tab=guaranteed_tab,
                                    revision_actor=session.get("revision_mobile_user") or "Сайт",
                                    edit_id=edit_id if editing else None)
 
@@ -297,7 +381,10 @@ def register_inventory_revision(site):
             return jsonify(ok=True, revision=[], catalog=[])
         with site.SessionLocal() as db:
             revision = db.query(RevisionPart).filter(or_(matches(RevisionPart.part_number, query),
-                                                       RevisionPart.barcode == query)).order_by(RevisionPart.id).limit(20).all()
+                RevisionPart.barcode == query, RevisionPart.cross_offers.any(matches(RevisionCrossOffer.code, query))))
+            if request.args.get("scope") == "guaranteed":
+                revision = revision.order_by(desc(RevisionPart.guaranteed), RevisionPart.id)
+            revision = revision.limit(20).all()
             templates = db.query(site.PartTemplate).filter(or_(matches(site.PartTemplate.part_number, query),
                 site.PartTemplate.barcode == query)).order_by(site.PartTemplate.part_number, site.PartTemplate.id).limit(25).all()
             catalog = [card(row, "template") for row in templates]
@@ -412,6 +499,8 @@ def register_inventory_revision(site):
         actor = getattr(g, "native_revision_actor", None) or session.get("revision_mobile_user") or "Сайт"
         via = "mobile" if getattr(g, "native_revision_authorized", False) or session.get("revision_mobile_user") else "website"
         with site.SessionLocal() as db:
+            if action in {"create", "update"} and db.get_bind().dialect.name == "postgresql":
+                db.execute(text("SELECT pg_advisory_xact_lock(726576660005)"))
             lock_product_number(db, values["part_number"])
             previous = db.get(RevisionOperation, request_id)
             if previous:
@@ -434,7 +523,18 @@ def register_inventory_revision(site):
                     return error("Номер товару не збігається з вибраною карткою.")
                 if action == "update" and payload.get("version") != target.version:
                     return error("Картку вже змінено. Перезавантажте сторінку та повторіть редагування.", 409)
-            if action == "create" or (action == "update" and target.part_key != values["part_key"]):
+            guaranteed = bool((target and target.guaranteed) or payload.get("guaranteed") is True)
+            old_offers = offer_prices(target)
+            changes = None
+            if action in {"create", "update"}:
+                try:
+                    if guaranteed:
+                        changes = (priced_cross_numbers(payload["cross_offers"]) if "cross_offers" in payload else
+                                   {offer.code_key: (offer.code, offer.price_usd) for offer in target.cross_offers} if target else {})
+                    check_offer_codes(db, target, values["part_key"], changes or {}, guaranteed)
+                except ValueError as exc:
+                    return error(str(exc), 409)
+            if not guaranteed and (action == "create" or (action == "update" and target.part_key != values["part_key"])):
                 duplicates = db.query(RevisionPart).filter_by(part_key=values["part_key"]).order_by(RevisionPart.id).all()
                 if duplicates and payload.get("duplicate_action") != "new_card":
                     return error("Такий товар уже є в ревізії. Додати кількість чи створити нову картку?", 409,
@@ -472,17 +572,36 @@ def register_inventory_revision(site):
                 values["photo_urls"] = independent_photos(values["photo_urls"])
                 for field, value in values.items():
                     setattr(target, field, value)
+                if guaranteed:
+                    target.guaranteed = True
+                    existing = {offer.code_key: offer for offer in target.cross_offers}
+                    for key, offer in existing.items():
+                        if key not in changes:
+                            target.cross_offers.remove(offer)
+                    for key, (code, price) in changes.items():
+                        offer = existing.get(key)
+                        if offer is None:
+                            offer = RevisionCrossOffer(code_key=key)
+                            target.cross_offers.append(offer)
+                        offer.code, offer.price_usd = code, price
+                    target.cross_numbers = "\n".join(code for code, _ in changes.values())
             target.verified_at = datetime.utcnow()
             target.updated_by = actor
             target.version = (target.version or 0) + 1
             db.flush()
             ensure_barcode(db, target)
             part = site.publish_revision_part(db, target)
-            site.marketplaces.queue_product_change(db, part, before_qty=previous_qty_on_site, before_price=previous_site_price)
+            site.marketplaces.queue_product_change(db, part, before_qty=previous_qty_on_site, before_price=previous_site_price,
+                                                    cross_prices=(old_offers, offer_prices(target)) if target.guaranteed else None)
             if previous_site_price is not None and site.marketplaces.money(part.price_usd) != site.marketplaces.money(previous_site_price):
                 site.marketplaces.notify_price_change(db, part, previous_site_price, before_qty=previous_qty_on_site, context="Ревізія")
             else:
                 site.queue_part_inventory_change(db, part, previous_qty_on_site, context_label="Ревізія")
+            if changes is not None:
+                for key, (code, price) in changes.items():
+                    if key in old_offers and old_offers[key] != price:
+                        site.queue_telegram_message(db, f"Ревізія · {part.part_number}\n{code} · {part.name}\n"
+                                                    f"Ціна: ${old_offers[key]:.2f} → ${price:.2f}")
             db.add(RevisionOperation(request_id=request_id, request_hash=fingerprint, part_id=target.id,
                                      actor=actor, action=action, qty_delta=target.qty - previous_qty, qty_after=target.qty))
             try:
@@ -507,20 +626,31 @@ def register_inventory_revision(site):
         fields = ["id", "part_number", "name", "brand", "producer_type", "barcode", "qty", "price_usd",
                   "warehouse_name", "location", "description", "photo_urls", "youtube_url", "cross_numbers", "verified_at",
                   "created_by", "updated_by", "created_via"]
-        writer.writerow(fields + ["label", "Стан"])
+        guaranteed_scope = request.args.get("scope") == "guaranteed"
+        extra_fields = ["main_part_number"] if guaranteed_scope else []
+        writer.writerow(fields + ["label", "Стан"] + extra_fields)
         with site.SessionLocal() as db:
-            for row in db.query(RevisionPart).order_by(RevisionPart.id).yield_per(500):
-                values = [format(row.price_usd, ".2f") if field == "price_usd" else str(getattr(row, field))
-                          for field in fields]
-                values += ["Перевірена наявність", site.warehouse_condition_label(row)]
-                # Text remains text when this file is opened in a spreadsheet.
-                writer.writerow(["'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value for value in values])
+            query = db.query(RevisionPart)
+            if guaranteed_scope:
+                query = query.filter(RevisionPart.guaranteed.is_(True))
+            for row in query.order_by(RevisionPart.id).yield_per(500):
+                for offer in expand_offers(row, revision_price_fields(row)):
+                    overrides = {"part_number": offer["code"], "price_usd": format(offer["price"], ".2f")}
+                    values = [overrides[field] if field in overrides else str(getattr(row, field)) for field in fields]
+                    values += ["Гарантована наявність" if row.guaranteed else "Перевірена наявність",
+                               site.warehouse_condition_label(row)]
+                    if guaranteed_scope:
+                        values.append(row.part_number)
+                    # Text remains text when this file is opened in a spreadsheet.
+                    writer.writerow(["'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value for value in values])
         return Response("\ufeff" + output.getvalue(), mimetype="text/csv; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="verified-inventory.csv"',
                                  "Cache-Control": "no-store"})
 
-    def revision_export_records(db, include_zero=False):
+    def revision_export_records(db, include_zero=False, *, guaranteed_only=False):
         query = db.query(RevisionPart)
+        if guaranteed_only:
+            query = query.filter(RevisionPart.guaranteed.is_(True))
         if not include_zero:
             query = query.filter(RevisionPart.qty > 0)
         rows = query.order_by(RevisionPart.id).all()
@@ -540,28 +670,31 @@ def register_inventory_revision(site):
                     candidates.setdefault(key, {}).setdefault(brand.casefold(), brand)
         inferred = {key: next(iter(values.values())) for key, values in candidates.items() if len(values) == 1}
         publications = {link.revision_id: link.part_id for link in db.query(site.RevisionPublication)}
-        return [{**revision_price_fields(row),
-                 "brand": (row.brand or "").strip() or inferred.get(row.part_key, ""),
-                 "part_id": publications.get(row.id),
-                 "cross_numbers": site.normalize_cross_numbers(row.cross_numbers, row.part_number),
-                 "photos": [site.absolute_public_url(url) for url in photos(row.photo_urls)]}
-                   for row in rows]
+        records = []
+        for row in rows:
+            records.extend(expand_offers(row, {**revision_price_fields(row),
+                "brand": (row.brand or "").strip() or inferred.get(row.part_key, ""),
+                "part_id": publications.get(row.id),
+                "cross_numbers": site.normalize_cross_numbers(row.cross_numbers, row.part_number),
+                "photos": [site.absolute_public_url(url) for url in photos(row.photo_urls)]}))
+        return records
 
     @site.app.route("/api/mobile/inventory-revision/export/avtopro")
     @site.app.route("/admin/revision/export/avtopro")
     @revision_access
     def inventory_revision_export_avtopro():
+        guaranteed_scope = request.args.get("scope") == "guaranteed"
         with site.SessionLocal() as db:
-            records = revision_export_records(db)
+            records = revision_export_records(db, guaranteed_only=guaranteed_scope)
             ready, issues = review_download_records(records)
             if not ready or (issues and request.args.get("ready") != "1"):
                 if getattr(g, "native_revision_authorized", False):
                     response = jsonify(ok=False, error="export_validation", ready_count=len(ready),
-                        issues=[{"id": row["id"], "part_number": row["code"], "error": row["error"]} for row in issues])
+                        issues=[{"id": row.get("revision_id", row["id"]), "part_number": row["code"], "error": row["error"]} for row in issues])
                     response.status_code = 422
                 else:
                     response = site.app.make_response(render_template("revision_export_review.html",
-                        issues=issues, ready_count=len(ready), total_count=len(records)))
+                        issues=issues, ready_count=len(ready), total_count=len(records), guaranteed_scope=guaranteed_scope))
                 response.headers["Cache-Control"] = "no-store"
                 return response
             payload, count = build_download_csv(ready)
@@ -573,4 +706,6 @@ def register_inventory_revision(site):
     from .prom_revision_export import register_prom_revision_export
     register_prom_revision_export(site, revision_access, valid_token, revision_export_records)
     site.serialize_revision_card = card
+    site.RevisionCrossOffer = RevisionCrossOffer
+    site.expand_revision_offers = expand_offers
     return RevisionPart, RevisionOperation

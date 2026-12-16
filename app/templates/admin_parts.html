@@ -6,7 +6,7 @@
 {% from '_location_badge.html' import location_badge %}
 {% from '_revision_product_actions.html' import revision_product_actions %}
 {% block admin_content %}
-<link rel="stylesheet" href="{{ url_for('static', filename='inventory-revision.css') }}?v=20261216-1">
+<link rel="stylesheet" href="{{ url_for('static', filename='inventory-revision.css') }}?v=20261216-2">
 <section id="inventory-revision" data-products="1"
          data-save-url="{{ url_for('inventory_revision_save') }}" data-upload-url="{{ url_for('inventory_revision_photos') }}" data-token="{{ revision_token }}">
 <script type="application/json" id="revision-page-cards">{{ revision_cards|tojson }}</script>
@@ -68,7 +68,7 @@
       <label class="field-label">Склад</label>
       <select name="warehouse_id" id="create-warehouse-id" required>
         <option value="all" style="color:#b91c1c;font-weight:700">Всі товари</option>
-        {% for warehouse in warehouses if warehouse.id|string != revision_warehouse_id %}
+        {% for warehouse in warehouses if warehouse.id|string not in revision_warehouse_ids %}
         <option value="{{ warehouse.id }}" {% if selected_warehouse and selected_warehouse.id == warehouse.id %}selected{% endif %}>{{ warehouse.name }}</option>
         {% endfor %}
       </select>
@@ -216,7 +216,7 @@
             <label class="field-label">Склад</label>
             <select name="warehouse_id" data-warehouse-select>
               <option value="all" style="color:#b91c1c;font-weight:700" {% if item.primaryWarehouseId == 'all' %}selected{% endif %}>Всі товари</option>
-              {% for warehouse in warehouses if warehouse.id|string != revision_warehouse_id %}
+              {% for warehouse in warehouses if warehouse.id|string not in revision_warehouse_ids %}
               <option value="{{ warehouse.id }}" {% if item.primaryWarehouseId == warehouse.id|string %}selected{% endif %}>{{ warehouse.name }}</option>
               {% endfor %}
             </select>

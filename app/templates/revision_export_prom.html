@@ -3,7 +3,8 @@
 {% block admin_content %}
 <link rel="stylesheet" href="{{ url_for('static', filename='inventory-revision.css') }}?v=20261114-3">
 <section id="inventory-revision">
-  <div class="panel-header"><div><h2>Експорт для Prom</h2><p class="muted">Товари ревізії · XLSX · назви, описи й пошукові запити UA/RU · фото · категорії</p></div><a class="btn ghost" href="{{ url_for('admin_inventory_revision') }}">До ревізії</a></div>
+  {% set revision_tab = 'guaranteed' if guaranteed_scope else none %}
+  <div class="panel-header"><div><h2>Експорт для Prom</h2><p class="muted">{{ 'Склад гарантованої наявності' if guaranteed_scope else 'Товари ревізії' }} · XLSX · назви, описи й пошукові запити UA/RU · фото · категорії</p></div><a class="btn ghost" href="{{ url_for('admin_inventory_revision', tab=revision_tab) }}">До ревізії</a></div>
   {% if error %}<div class="card revision-export-notice" role="alert"><strong class="revision-export-error">{{ error }}</strong></div>{% endif %}
   <form method="post" class="card revision-prom-form">
     <input type="hidden" name="revision_token" value="{{ revision_token }}">
@@ -30,13 +31,13 @@
       {% for item in products %}<div class="revision-prom-preview" data-prom-photos="{{ item.photos|tojson|forceescape }}"><strong>{{ item.code }} · {{ item.name }}</strong><div>{{ item.qty }} шт. · {{ item.price_uah }} грн · {{ 'Наявний ID: ' + item.remote_id if item.remote_id else 'Новий товар' }}</div>
         <label>ID категорії Prom<input name="category_{{ item.id }}" value="{{ item.category_id }}" list="prom-category-options" inputmode="numeric"></label>
         {% if item.photos %}<a href="{{ item.photos[0] }}" target="_blank" rel="noopener noreferrer">Відкрити перше фото ↗</a>{% endif %}
-        <p data-photo-status role="status"></p><a href="{{ url_for('admin_inventory_revision', edit=item.id) }}">Редагувати картку / додати фото ↗</a>
+        <p data-photo-status role="status"></p><a href="{{ url_for('admin_inventory_revision', edit=item.revision_id|default(item.id), tab=revision_tab) }}">Редагувати картку / додати фото ↗</a>
         {% for warning in item.warnings %}<p class="revision-export-error">{{ warning }}</p>{% endfor %}
       </div>{% endfor %}
       </div>
     </details>
   </form>
-  {% for item in issues %}<article class="card revision-export-issue"><div><strong>#{{ item.id }} · {{ item.code }}</strong><h3>{{ item.name }}</h3><p class="revision-export-error">{{ item.error }}</p></div><a class="btn ghost" href="{{ url_for('admin_inventory_revision', edit=item.id) }}">Виправити картку</a></article>{% endfor %}
+  {% for item in issues %}{% set master_id = item.revision_id|default(item.id) %}<article class="card revision-export-issue"><div><strong>#{{ master_id }} · {{ item.code }}</strong><h3>{{ item.name }}</h3><p class="revision-export-error">{{ item.error }}</p></div><a class="btn ghost" href="{{ url_for('admin_inventory_revision', edit=master_id, tab=revision_tab) }}">Виправити картку</a></article>{% endfor %}
   <details class="card revision-export-notice"><summary>Оновити довідник із поточного експорту Prom</summary><p>Завантажте XLSX із кабінету Prom для актуальних ID, категорій і фото. Файл замінить довідник для наступних експортів. Зберігаються лише поля товарів; особисті нотатки не зберігаються.</p>
     <form method="post" enctype="multipart/form-data"><input type="hidden" name="revision_token" value="{{ revision_token }}"><input type="hidden" name="action" value="reference"><input type="hidden" name="rate" value="{{ options.rate }}"><input type="hidden" name="markup" value="{{ options.markup }}"><input type="hidden" name="chunk_size" value="{{ options.chunk_size }}"><input type="hidden" name="only_new" value="{{ '1' if options.only_new else '' }}"><input type="hidden" name="include_zero" value="{{ '1' if options.include_zero else '' }}"><input type="file" name="reference" accept=".xlsx" required><button class="btn ghost" type="submit">Зберегти довідник Prom</button></form>
   </details>

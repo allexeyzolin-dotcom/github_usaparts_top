@@ -11,6 +11,7 @@ from .inventory_revision import number_key
 
 
 WAREHOUSE_SETTING = "revision_public_warehouse_id"
+GUARANTEED_WAREHOUSE_SETTING = "revision_guaranteed_warehouse_id"
 STOCK_MIGRATION_SETTING = "revision_stock_move_v1"
 MOVED_NOTE_PREFIX = "Перенесено в ревізію: картка №"
 
@@ -24,30 +25,33 @@ def register_revision_publication(site):
     site.Part.revision_publication = relationship(
         RevisionPublication, uselist=False, cascade="all, delete-orphan", lazy="selectin")
 
-    def warehouse_setting(db):
-        row = db.query(site.ApiSetting).filter_by(setting_key=WAREHOUSE_SETTING).first()
+    def warehouse_setting(db, guaranteed=False):
+        key = GUARANTEED_WAREHOUSE_SETTING if guaranteed else WAREHOUSE_SETTING
+        row = db.query(site.ApiSetting).filter_by(setting_key=key).first()
         return row.setting_value if row else ""
 
-    def publication_warehouse(db):
+    def publication_warehouse(db, guaranteed=False):
         # All workers share one managed warehouse. Never adopt a user's warehouse by name.
-        setting = warehouse_setting(db)
+        setting = warehouse_setting(db, guaranteed)
         warehouse = db.get(site.Warehouse, int(setting)) if setting.isdigit() else None
         if warehouse is not None:
             return warehouse
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 726576660002})
-        setting = warehouse_setting(db)
+        setting = warehouse_setting(db, guaranteed)
         warehouse = db.get(site.Warehouse, int(setting)) if setting.isdigit() else None
         if warehouse is None:
-            name = "Ревізія"
+            base_name = "Ревізія Склад гарантованої наявності" if guaranteed else "Ревізія"
+            name = base_name
             suffix = 1
             while db.query(site.Warehouse.id).filter_by(name=name).first():
-                name = f"Ревізія ({suffix})"
+                name = f"{base_name} ({suffix})"
                 suffix += 1
-            warehouse = site.Warehouse(name=name, showcase_name="Перевірена наявність", markup_percent=0)
+            showcase = "Гарантована наявність" if guaranteed else "Перевірена наявність"
+            warehouse = site.Warehouse(name=name, showcase_name=showcase, markup_percent=0)
             db.add(warehouse)
             db.flush()
-            site.set_setting(db, WAREHOUSE_SETTING, str(warehouse.id))
+            site.set_setting(db, GUARANTEED_WAREHOUSE_SETTING if guaranteed else WAREHOUSE_SETTING, str(warehouse.id))
         return warehouse
 
     def stock_candidates(db):
@@ -71,7 +75,7 @@ def register_revision_publication(site):
                         {column.key: part_id}, synchronize_session="fetch")
 
     def publish(db, row, warehouse=None, candidates=None):
-        warehouse = warehouse or publication_warehouse(db)
+        warehouse = warehouse or publication_warehouse(db, row.guaranteed)
         candidates = stock_candidates(db) if candidates is None else candidates
         identifiers = candidates.get(number_key(row.part_number), [])
         matches = db.query(site.Part).filter(site.Part.id.in_(identifiers),
@@ -135,7 +139,7 @@ def register_revision_publication(site):
     def backup_before_move(db):
         """Back up stock and FK pointers before the one-time cleanup; never include credentials."""
         tables = {"parts", "part_templates", "receiving_draft_items", "transit_orders",
-                  "revision_parts", "revision_publications", "warehouses", "storage_locations"}
+                  "revision_parts", "revision_publications", "revision_cross_offers", "warehouses", "storage_locations"}
         snapshot = {"created_at": datetime.utcnow().isoformat(), "tables": {}, "references": {}}
         for table in site.Base.metadata.sorted_tables:
             if table.name in tables:
@@ -171,10 +175,11 @@ def register_revision_publication(site):
                 db.query(model).update({"storage_location": ""}, synchronize_session="fetch")
         rows = db.query(site.RevisionPart).order_by(site.RevisionPart.id).all()
         candidates = stock_candidates(db)
+        guaranteed_warehouse = publication_warehouse(db, True) if any(row.guaranteed for row in rows) else None
         for row in rows:
             lock_publication(db, row.id)
             db.refresh(row, with_for_update=True)
-            publish(db, row, warehouse, candidates)
+            publish(db, row, guaranteed_warehouse if row.guaranteed else warehouse, candidates)
         if not migration:
             site.set_setting(db, STOCK_MIGRATION_SETTING, json.dumps({"backup": str(backup),
                 "completed_at": datetime.utcnow().isoformat()}, ensure_ascii=False))

@@ -29,6 +29,7 @@ def parse_markup(value):
 def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy='strict'):
     multiplier = 1 + parse_markup(markup_percent) / 100
     groups = {}
+    shared_codes = set()
     for item in records:
         if item['deleted'] or not item['in_stock'] or item['qty'] <= 0:
             continue
@@ -53,6 +54,8 @@ def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy=
         description = str(item.get('name') or '').replace('\r', ' ').replace('\n', ' ')
         photos = list(dict.fromkeys(item.get('photos') or [])) if include_photos else []
         if key in groups:
+            if item.get('shared_stock') or key in shared_codes:
+                raise FeedError(f'Артикул {brand} {code} має окремий і спільний залишки. Звірте картки складу.')
             row = groups[key]
             if price_policy == 'highest':
                 row[2] = format(max(Decimal(row[2]), price), '.2f')
@@ -63,6 +66,8 @@ def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy=
         else:
             groups[key] = [brand, code, format(price, '.2f'), item['qty'],
                            '1' if used else '', '1' if restored else '', description, photos]
+            if item.get('shared_stock'):
+                shared_codes.add(key)
     if not groups:
         raise FeedError('На складі немає товарів для прайсу. Перевірте залишки та зняття товарів на Автопро вручну.')
     return [groups[key] for key in sorted(groups)]
@@ -92,9 +97,14 @@ def review_download_records(records):
         groups.setdefault(key, []).append((record, row[2]))
     ready = []
     for entries in groups.values():
-        if len({price for _, price in entries}) > 1:
-            issues.extend({**record, 'error': 'Різні ціни для однакового виробника, артикула та стану.'}
-                          for record, _ in entries)
+        if len(entries) > 1 and any(record.get('shared_stock') for record, _ in entries):
+            reason = 'Один артикул має кілька складських карток, зокрема картку зі спільним залишком.'
+        elif len({price for _, price in entries}) > 1:
+            reason = 'Різні ціни для однакового виробника, артикула та стану.'
+        else:
+            reason = ''
+        if reason:
+            issues.extend({**record, 'error': reason} for record, _ in entries)
         else:
             ready.extend(record for record, _ in entries)
     return ready, issues

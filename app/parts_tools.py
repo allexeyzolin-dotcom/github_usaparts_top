@@ -1,8 +1,23 @@
 """Locate inventory across warehouses and share the selected product cover."""
 from sqlalchemy import or_
 
+from .inventory_revision import number_key
+
+
+def priced_cross_stock_query(site, db, query, *, exact=False):
+    offer = site.RevisionCrossOffer
+    key = number_key(query)
+    match = offer.code_key == key if exact or not key else offer.code_key.contains(key)
+    return db.query(site.RevisionPublication.part_id).join(
+        offer, offer.revision_id == site.RevisionPublication.revision_id).filter(match)
+
 
 def locate(site, db, query):
+    primary = db.query(site.Part).filter(
+        site.Part.id.in_(priced_cross_stock_query(site, db, query, exact=True).statement),
+        site.Part.is_deleted.is_(False)).one_or_none()
+    if primary:
+        return str(primary.warehouse_id), primary.part_number, {primary.part_number}
     needle = query.strip().casefold()
     compact = site.compact_part_code(query)
     exact, barcodes, crosses = set(), set(), set()
@@ -25,6 +40,9 @@ def locate(site, db, query):
         for model in (site.Part, site.PartTemplate):
             fields = (model.part_number, model.name, model.description, model.brand, model.barcode, model.storage_location)
             numbers.update(number for number, in db.query(model.part_number).filter(or_(*[field.ilike(like, escape='\\') for field in fields])))
+        numbers.update(number for (number,) in db.query(site.Part.part_number).filter(
+            site.Part.id.in_(priced_cross_stock_query(site, db, query).statement),
+            site.Part.is_deleted.is_(False)))
     stocked = (db.query(site.Part).filter(site.Part.part_number.in_(numbers), site.Part.is_deleted.is_(False),
                                         site.Part.qty > 0).all()) if numbers else []
     warehouse_ids = {row.warehouse_id for row in stocked}

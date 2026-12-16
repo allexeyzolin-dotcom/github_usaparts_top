@@ -6,7 +6,7 @@
 {% from '_location_badge.html' import location_badge %}
 {% from '_revision_product_actions.html' import revision_product_actions %}
 {% block admin_content %}
-<link rel="stylesheet" href="{{ url_for('static', filename='inventory-revision.css') }}?v=20261216-2">
+<link rel="stylesheet" href="{{ url_for('static', filename='inventory-revision.css') }}?v=20261216-3">
 <section id="inventory-revision" data-products="1"
          data-save-url="{{ url_for('inventory_revision_save') }}" data-upload-url="{{ url_for('inventory_revision_photos') }}" data-token="{{ revision_token }}">
 <script type="application/json" id="revision-page-cards">{{ revision_cards|tojson }}</script>
@@ -32,7 +32,7 @@
     </div>
     <div class="stack parts-search-stack">
       <label class="field-label">Пошук по запчастинах</label>
-      <input name="q" id="parts-search-input" value="{{ q }}" placeholder="OEM, опис, штрихкод або службова інформація">
+      <input name="q" id="parts-search-input" value="{{ q }}" placeholder="OEM, крос-номер, опис або штрихкод">
       <div class="helper-note">Після 3 символів шукаємо у всіх складах. Товар без залишку відкриється для редагування.</div>
     </div>
     <div class="stack">
@@ -202,6 +202,7 @@
         <div class="muted compact-row-meta">
           {% for stock in item.assignedWarehouses %}<a class="text-link" href="{{ url_for('admin_parts', warehouse_id=stock.warehouseId, q=item.partNumber, locate='0') }}">{{ stock.warehouseName }}: {{ stock.qty }} шт.</a>{% endfor %}
           {% if item.crossNumbers %}<span>Крос: {{ item.crossNumbers|join(', ') }}</span>{% endif %}
+          {% if item.guaranteedCrossNumbers %}<span>Крос-номери складу: {{ item.guaranteedCrossNumbers|join(', ') }}</span>{% endif %}
           {% if item.youtubeUrl %}<a class="text-link" href="{{ item.youtubeUrl }}" target="_blank" rel="noopener">YouTube</a>{% endif %}
           <span data-summary-updated>Оновлено: {{ item.updatedAt or 'щойно' }}</span>
         </div>

@@ -4,6 +4,7 @@ import io
 import unittest
 from decimal import Decimal
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import test_inventory_revision as revision_tests
 
@@ -103,6 +104,53 @@ class RevisionPublicationTests(unittest.TestCase):
         page = self.client.get("/admin/revision?tab=guaranteed")
         self.assertIn("000A", page.text)
         self.assertNotIn("REGULAR", page.text)
+
+    def test_guaranteed_autoupdate_link_and_editing_through_products(self):
+        with self.sessions.begin() as db:
+            site.publish_existing_revision_parts(db)
+            warehouse_id = int(site.revision_warehouse_setting(db, True))
+            key = site.avtopro_feed_setting(warehouse_id)
+            token = db.query(site.ApiSetting).filter_by(setting_key=key).one().setting_value
+        self.login()
+        tab = "/admin/revision?tab=guaranteed"
+        price_path = f"/feeds/avtopro/{warehouse_id}/{token}/prices.csv"
+        empty = self.client.get(tab)
+        self.assertIn(price_path, empty.text)
+        self.assertEqual(empty.headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(self.client.get(price_path).status_code, 503)
+        card = self.create(part_number="MAIN-AV", guaranteed=True, qty="4", price_usd="22",
+                           cross_offers=[{"code": "01-AV", "price_usd": "13.25"}])
+        self.create(part_number="PART-ANOTHER-WAREHOUSE")
+        with self.sessions.begin() as db:
+            site.publish_existing_revision_parts(db)
+            self.assertEqual(db.query(site.ApiSetting).filter_by(setting_key=key).one().setting_value, token)
+        found = self.client.get("/admin/parts?locate=1&warehouse_id=all&q=01av")
+        self.assertEqual(found.status_code, 302)
+        self.assertIn(f"warehouse_id={warehouse_id}", found.location)
+        self.assertIn("q=MAIN-AV", found.location)
+        self.assertIn(f'data-revision-edit="revision-{card["id"]}"', self.client.get(found.location).text)
+        for path in (f"/admin/parts?warehouse_id={warehouse_id}&q=01av", "/admin/parts?warehouse_id=all&q=01av"):
+            page = self.client.get(path)
+            self.assertIn("MAIN-AV", page.text)
+            self.assertIn("01-AV", page.text)
+        updated = self.save(card, action="update", target_id=card["id"], qty="2",
+                            cross_offers=[{"code": "01-AV", "price_usd": "15.50"}])
+        self.assertEqual(updated.status_code, 200, updated.text)
+        response = self.client.get(price_path)
+        self.assertEqual(response.status_code, 200, response.text)
+        rows = list(csv.reader(io.StringIO(response.data.decode("utf-8-sig")), delimiter=";"))
+        self.assertEqual([row[1:4] for row in rows], [["01-AV", "15.50", "2"], ["MAIN-AV", "22.00", "2"]])
+        self.assertNotIn("PART-ANOTHER-WAREHOUSE", response.text)
+        with self.client.session_transaction() as session:
+            csrf = session["avtopro_feed_form_token"]
+        fields = {"csrf_token": csrf, "return_to": "guaranteed", "warehouse_id": warehouse_id}
+        self.client.post("/admin/avtopro-feeds", data={**fields, "action": "disable"})
+        with self.sessions.begin() as db:
+            site.publish_existing_revision_parts(db)
+        self.assertEqual(self.client.get(price_path).status_code, 404)
+        enabled = self.client.post("/admin/avtopro-feeds", data={**fields, "action": "enable"})
+        self.assertEqual(urlsplit(enabled.location).query, "tab=guaranteed")
+        self.assertEqual(self.client.get(price_path).status_code, 404)
 
     def test_guaranteed_cross_number_cannot_use_a_second_stock_pool(self):
         counted = self.create(part_number="PRIMARY-8", guaranteed=True,

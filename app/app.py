@@ -1429,6 +1429,10 @@ def sync_template_from_part(db, part: Part, prefer_part_values: bool = False):
 def build_all_goods_cards(db, query_text: str = ""):
     templates = db.query(PartTemplate).order_by(desc(PartTemplate.updated_at), PartTemplate.part_number.asc()).all()
     parts = db.query(Part).order_by(desc(Part.updated_at), Part.part_number.asc()).all()
+    priced_crosses = {}
+    for part_id, code, key in db.query(RevisionPublication.part_id, RevisionCrossOffer.code, RevisionCrossOffer.code_key).join(
+            RevisionCrossOffer, RevisionCrossOffer.revision_id == RevisionPublication.revision_id):
+        priced_crosses.setdefault(part_id, []).append((code, key))
     template_map = {}
     parts_map: dict[str, list[Part]] = {}
 
@@ -1446,6 +1450,7 @@ def build_all_goods_cards(db, query_text: str = ""):
         parts_map.setdefault(key, []).append(part)
 
     needle = normalize_text(query_text or "").strip().casefold()
+    cross_query = revision_number_key(query_text)
     cards = []
     for part_number in sorted(set(template_map.keys()) | set(parts_map.keys())):
         template = template_map.get(part_number)
@@ -1478,6 +1483,7 @@ def build_all_goods_cards(db, query_text: str = ""):
             (template.barcode if template else exemplar.barcode if exemplar else "")
         ).strip()
         cross_numbers = template_cross_numbers(template)
+        guaranteed_crosses = [entry for part in active_parts for entry in priced_crosses.get(part.id, [])]
         photo_url = primary_template_photo(template) if template and not revision_only else ""
         if not photo_url and exemplar:
             photo_url = primary_part_photo(exemplar)
@@ -1518,7 +1524,8 @@ def build_all_goods_cards(db, query_text: str = ""):
                 " ".join(location_payload(part)["storageLocation"] for part in related_parts),
             ]
         ).casefold()
-        if needle and needle not in haystack:
+        matches_priced_cross = cross_query and any(cross_query in key for _, key in guaranteed_crosses)
+        if needle and needle not in haystack and not matches_priced_cross:
             continue
 
         updated_at = (
@@ -1552,6 +1559,7 @@ def build_all_goods_cards(db, query_text: str = ""):
                 "brand": brand,
                 "barcode": barcode,
                 "crossNumbers": cross_numbers,
+                "guaranteedCrossNumbers": [code for code, _ in guaranteed_crosses],
                 "photoUrl": photo_url,
                 "galleryCount": len(gallery),
                 "gallery": gallery,
@@ -10627,6 +10635,7 @@ def admin_parts():
                     | (Part.barcode.ilike(like, escape='\\'))
                     | (Part.brand.ilike(like, escape='\\'))
                     | (Part.storage_location.ilike(like, escape='\\'))
+                    | Part.id.in_(parts_tools.priced_cross_stock_query(sys.modules[__name__], db, query_text).statement)
                 )
             total_parts = parts_query.count()
             pagination = admin_parts_pagination(requested_page, requested_per_page, total_parts)
@@ -15516,6 +15525,18 @@ def avtopro_feed_setting(warehouse_id):
     return f"avtopro_feed_token:{warehouse_id}"
 
 
+def ensure_avtopro_feed_token(db, warehouse_id, *, reenable=False):
+    key = avtopro_feed_setting(warehouse_id)
+    record = db.query(ApiSetting).filter_by(setting_key=key).one_or_none()
+    if record is None or (reenable and not record.setting_value):
+        set_setting(db, key, secrets.token_urlsafe(32))
+
+
+def avtopro_feed_url(settings, warehouse_id):
+    token = settings.get(avtopro_feed_setting(warehouse_id), "")
+    return absolute_public_url(url_for("avtopro_price_feed", warehouse_id=warehouse_id, token=token)) if token else ""
+
+
 def avtopro_feed_options(settings, warehouse_id):
     value = settings.get(f"avtopro_feed_options:{warehouse_id}", "")
     return json.loads(value) if value else {"include_photos": True, "markup_percent": "0.00"}
@@ -15527,18 +15548,22 @@ def avtopro_feeds(db):
         Part.is_deleted == False, Part.in_stock == True, Part.qty > 0
     ).group_by(Part.warehouse_id).all()
     stock = {identifier: (int(count), int(quantity or 0)) for identifier, count, quantity in stock_rows}
+    alias_counts = dict(db.query(Part.warehouse_id, func.count(RevisionCrossOffer.id))
+                        .select_from(Part).join(RevisionPublication, RevisionPublication.part_id == Part.id)
+                        .join(RevisionCrossOffer, RevisionCrossOffer.revision_id == RevisionPublication.revision_id)
+                        .filter(Part.is_deleted.is_(False), Part.in_stock.is_(True), Part.qty > 0)
+                        .group_by(Part.warehouse_id))
     scopes = [(0, "Усі актуальні товари")] + [
         (w.id, w.name) for w in db.query(Warehouse).order_by(Warehouse.name, Warehouse.id).all()]
     feeds = []
     for warehouse_id, name in scopes:
-        token = settings.get(avtopro_feed_setting(warehouse_id), "")
         positions, quantity = stock.get(warehouse_id, (0, 0)) if warehouse_id else (
             sum(row[0] for row in stock.values()), sum(row[1] for row in stock.values()))
+        positions += alias_counts.get(warehouse_id, 0) if warehouse_id else sum(alias_counts.values())
         feeds.append({"id": warehouse_id, "name": name, "all_stock": warehouse_id == 0,
                       "positions": positions, "quantity": quantity,
                       "options": avtopro_feed_options(settings, warehouse_id),
-                      "url": absolute_public_url(url_for("avtopro_price_feed", warehouse_id=warehouse_id,
-                                                          token=token)) if token else ""})
+                      "url": avtopro_feed_url(settings, warehouse_id)})
     return feeds
 
 
@@ -15557,7 +15582,13 @@ def admin_avtopro_feeds():
             action = request.form.get("action")
             if action not in {"enable", "disable", "preferences"}:
                 abort(400)
-            destination = url_for("admin_marketplaces", tab="avtopro") if request.form.get("return_to") == "marketplaces" else url_for("admin_avtopro_feeds")
+            return_to = request.form.get("return_to")
+            if return_to == "guaranteed":
+                destination = url_for("admin_inventory_revision", tab="guaranteed")
+            elif return_to == "marketplaces":
+                destination = url_for("admin_marketplaces", tab="avtopro")
+            else:
+                destination = url_for("admin_avtopro_feeds")
             if action == "preferences":
                 try:
                     markup = parse_markup(request.form.get("markup_percent", ""))
@@ -15566,15 +15597,14 @@ def admin_avtopro_feeds():
                     return redirect(destination)
                 set_setting(db, f"avtopro_feed_options:{warehouse_id}", json.dumps({
                     "include_photos": request.form.get("include_photos") == "1", "markup_percent": format(markup, ".2f")}))
-            key = avtopro_feed_setting(warehouse_id)
-            setting = db.query(ApiSetting).filter(ApiSetting.setting_key == key).one_or_none()
             if action == "enable":
                 # Repeated clicks keep the existing URL, so scheduled downloads keep working.
-                if not setting or not setting.setting_value:
-                    set_setting(db, key, secrets.token_urlsafe(32))
-            elif action == "disable" and setting:
-                setting.setting_value = ""
-                setting.updated_at = now()
+                ensure_avtopro_feed_token(db, warehouse_id, reenable=True)
+            elif action == "disable":
+                setting = db.query(ApiSetting).filter_by(setting_key=avtopro_feed_setting(warehouse_id)).one_or_none()
+                if setting:
+                    setting.setting_value = ""
+                    setting.updated_at = now()
             db.commit()
             flash("Налаштування прайсу збережено." if action == "preferences" else "Посилання створено." if action == "enable" else "Посилання вимкнено.", "success")
             return redirect(destination)
@@ -15647,7 +15677,7 @@ def avtopro_price_feed(warehouse_id, token):
 from . import marketplaces
 marketplace_models = marketplaces.install(app, sys.modules[__name__])
 
-from .inventory_revision import register_inventory_revision, lock_product_number, migrate_revision_condition
+from .inventory_revision import register_inventory_revision, lock_product_number, migrate_revision_condition, number_key as revision_number_key
 
 RevisionPart, RevisionOperation = register_inventory_revision(sys.modules[__name__])
 

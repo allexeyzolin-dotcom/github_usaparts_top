@@ -1,0 +1,5 @@
+<ul class="revision-cross-prices" aria-label="Крос-номери й ціни">
+  {% for offer in offers %}
+  <li><strong>{{ offer.code }}</strong> · ${{ offer.price_usd }}</li>
+  {% endfor %}
+</ul>

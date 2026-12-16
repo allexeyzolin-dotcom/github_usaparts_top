@@ -1,8 +1,11 @@
 {% macro revision_product_actions(key, card, show_number=false) %}
   {% if card %}
   <div class="stack revision-product-actions">
-    <strong>Ревізія{% if show_number %} · Картка №{{ card.id }}{% endif %}</strong>
+    <strong>{{ 'Склад гарантованої наявності' if card.guaranteed else 'Ревізія' }}{% if show_number %} · Картка №{{ card.id }}{% endif %}</strong>
     <span>{{ card.qty }} шт. · ${{ card.price_usd }}</span>
+    {% if card.cross_offers %}
+    {% with offers = card.cross_offers %}{% include '_revision_cross_prices.html' %}{% endwith %}
+    {% endif %}
     <div class="button-row">
       <button class="btn ghost small" type="button" data-revision-edit="{{ key }}">Редагувати картку ревізії</button>
       <button class="btn ghost small" type="button" data-revision-add="{{ key }}">Додати кількість</button>

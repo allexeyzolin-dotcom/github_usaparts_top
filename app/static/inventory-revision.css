@@ -78,6 +78,11 @@ dialog.revision-dialog{width:min(740px,calc(100% - 24px));max-height:90dvh;overf
 .revision-cross-row{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) auto;gap:8px;align-items:center;margin-bottom:8px}
 .revision-cross-row input{width:100%}
 .revision-cross-prices{display:flex;flex-wrap:wrap;gap:6px 12px;list-style:none;margin:8px 0 0;padding:0;font-size:13px}
+.revision-feed-box{display:grid;gap:10px;margin:0 0 16px}
+.revision-feed-box .revision-input-row input{flex:1;min-width:0}
+.revision-feed-box .revision-input-row button{white-space:nowrap}
+.revision-feed-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.revision-feed-header h3,.revision-feed-box p{margin:0}
 .revision-dialog[data-mode="increment"] .revision-fields{grid-template-columns:1fr}
 .revision-fields label{display:grid;gap:6px;font-size:12px;font-weight:600;min-width:0}
 .revision-fields input,.revision-fields textarea{background:#f8fafc;color:#152234;border:1px solid #dce4ee;font:inherit;font-size:14px;min-width:0}

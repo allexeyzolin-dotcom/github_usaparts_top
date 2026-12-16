@@ -2,7 +2,7 @@
 {% from '_part_condition_field.html' import condition_field %}
 {% block admin_body_class %}inventory-revision-page{% if is_mobile_revision %} revision-mobile-client{% endif %}{% endblock %}
 {% block admin_content %}
-<link rel="stylesheet" href="{{ url_for('static', filename='inventory-revision.css') }}?v=20261216-2">
+<link rel="stylesheet" href="{{ url_for('static', filename='inventory-revision.css') }}?v=20261216-3">
 {% set mobile_client = 'android' if is_mobile_revision else none %}
 {% set scope = 'guaranteed' if guaranteed_tab else none %}
 <section id="inventory-revision" data-search-url="{{ url_for('inventory_revision_search') }}"
@@ -17,7 +17,7 @@
       <a class="btn primary" href="{{ url_for('inventory_revision_export_avtopro', scope=scope) }}">Експорт для Автопро</a>
       <a class="btn primary" href="{{ url_for('inventory_revision_export_prom', scope=scope) }}">Експорт для Prom</a>
       <a class="btn ghost" href="{{ url_for('inventory_revision_export', scope=scope) }}">Експорт бази CSV</a>
-      <a class="btn ghost" href="{{ url_for('admin_avtopro_feeds') }}">Автооновлення Автопро</a>
+      <a class="btn ghost" href="{{ '#guaranteed-avtopro-feed' if guaranteed_tab and feed_warehouse_id else url_for('admin_avtopro_feeds') }}">Автооновлення Автопро</a>
       <a class="btn ghost" href="{{ url_for('admin_revision_google') }}">Google Merchant</a>
     </div>
   </div>
@@ -27,6 +27,36 @@
     <a class="order-group-tab{% if guaranteed_tab %} active{% endif %}" {% if guaranteed_tab %}aria-current="page"{% endif %} href="{{ url_for('admin_inventory_revision', tab='guaranteed', client=mobile_client) }}">Ревізія Склад гарантованої наявності</a>
     <a class="order-group-tab{% if issues_tab %} active{% endif %}" {% if issues_tab %}aria-current="page"{% endif %} href="{{ url_for('admin_inventory_revision', tab='issues', client=mobile_client) }}">Товари з помилками</a>
   </nav>
+
+  {% if guaranteed_tab and feed_warehouse_id %}
+  <section class="card revision-feed-box" id="guaranteed-avtopro-feed" aria-labelledby="guaranteed-feed-title">
+    <div class="revision-feed-header">
+      <h3 id="guaranteed-feed-title">Автооновлення Автопро для цього складу</h3>
+      <a class="btn ghost small" href="{{ url_for('admin_parts', warehouse_id=feed_warehouse_id) }}">Редагувати в «Товарах»</a>
+    </div>
+    {% if guaranteed_feed_url %}
+    <label for="guaranteed-feed-url" class="field-label">Посилання на CSV для Автопро</label>
+    <div class="revision-input-row">
+      <input id="guaranteed-feed-url" readonly value="{{ guaranteed_feed_url }}" onclick="this.select()">
+      <button type="button" class="btn primary" data-copy-feed="guaranteed-feed-url" aria-describedby="guaranteed-copy-status">Копіювати посилання</button>
+    </div>
+    <div class="button-row">
+      {% if units %}<a class="btn ghost small" href="{{ guaranteed_feed_url }}" rel="noreferrer">Завантажити CSV</a>{% endif %}
+      <a class="btn ghost small" href="{{ url_for('admin_avtopro_feeds', _anchor='avtopro-warehouse-' ~ feed_warehouse_id) }}">Налаштування прайсу</a>
+    </div>
+    {% if not units %}<p class="helper-note">CSV стане доступним, коли на складі з’являться товари в наявності.</p>{% endif %}
+    <div id="guaranteed-copy-status" class="helper-note" role="status"></div>
+    {% else %}
+    <form action="{{ url_for('admin_avtopro_feeds') }}" method="post">
+      <input type="hidden" name="csrf_token" value="{{ feed_form_token }}">
+      <input type="hidden" name="warehouse_id" value="{{ feed_warehouse_id }}">
+      <input type="hidden" name="return_to" value="guaranteed">
+      <button class="btn primary" name="action" value="enable">Створити посилання</button>
+    </form>
+    {% endif %}
+  </section>
+  <script defer src="{{ url_for('static', filename='avtopro-feed-copy.js') }}"></script>
+  {% endif %}
 
   <div class="card revision-entry"{% if issues_tab %} hidden{% endif %}>
     <label class="field-label" for="revision-number">{{ 'Основний номер / крос-номер / штрихкод' if guaranteed_tab else 'Номер товару / штрихкод' }}</label>
@@ -87,9 +117,7 @@
         <div class="helper-note">Картка #{{ item.id }} · Перевірено {{ item.verified_label }}</div>
         {% if item.barcode %}<div class="helper-note">Штрихкод: {{ item.barcode }}</div>{% endif %}
         {% if item.cross_offers %}
-        <ul class="revision-cross-prices" aria-label="Крос-номери й ціни">
-          {% for offer in item.cross_offers %}<li><strong>{{ offer.code }}</strong> · ${{ offer.price_usd }}</li>{% endfor %}
-        </ul>
+        {% with offers = item.cross_offers %}{% include '_revision_cross_prices.html' %}{% endwith %}
         {% endif %}
         {% if item.issues %}
         <ul class="revision-card-issues">

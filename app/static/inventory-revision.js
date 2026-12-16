@@ -287,10 +287,16 @@
         if (!response.ok || !data.ok) throw new Error(data.error || 'Не вдалося зберегти товар.');
         saveStatus.textContent = 'Збережено. Перевірена наявність.';
         const destination = new URL(window.location.href);
-        if (root.dataset.products && payload.action === 'create') {
-          destination.searchParams.set('warehouse_id', 'all');
+        if (root.dataset.products && (payload.action === 'create' || (payload.action === 'update' && data.card.guaranteed))) {
+          if (payload.action === 'create') {
+            destination.searchParams.set('warehouse_id', 'all');
+          } else if (data.warehouse_id && destination.searchParams.get('warehouse_id') !== 'all') {
+            destination.searchParams.set('warehouse_id', data.warehouse_id);
+          }
           destination.searchParams.set('q', data.card.part_number);
           destination.searchParams.set('edit', data.card.part_number);
+          destination.searchParams.set('locate', '0');
+          destination.searchParams.delete('page');
         } else if (!root.dataset.products) {
           destination.searchParams.delete('edit');
           if (data.card.guaranteed) destination.searchParams.set('tab', 'guaranteed');

@@ -343,15 +343,23 @@ def register_inventory_revision(site):
                     (RevisionPart.verified_at == editing.verified_at) & (RevisionPart.id > editing.id))).count()
                 page = preceding // 50 + 1
             rows = stock_scope.order_by(desc(RevisionPart.verified_at), desc(RevisionPart.id)).offset((page - 1) * 50).limit(50).all()
-            return render_template("admin_inventory_revision.html", cards=[card(row) for row in rows],
+            feed_warehouse_id = site.revision_warehouse_setting(db, True) if guaranteed_tab else ""
+            feed_url = site.avtopro_feed_url(site.get_api_settings_map(db), int(feed_warehouse_id)) if feed_warehouse_id else ""
+            response = site.app.make_response(render_template("admin_inventory_revision.html", cards=[card(row) for row in rows],
                                    total=total, units=units, verified_value=verified_value,
                                    site_value_usd=site_value_usd, site_value_uah=site_value_uah,
                                    page=page, pages=pages,
                                    news=db.query(site.NewsFeed).order_by(desc(site.NewsFeed.created_at)).limit(12).all(),
                                    revision_token=session["revision_token"], is_mobile_revision=mobile,
                                    guaranteed_tab=guaranteed_tab,
+                                   feed_warehouse_id=feed_warehouse_id, guaranteed_feed_url=feed_url,
+                                   feed_form_token=session.setdefault("avtopro_feed_form_token", secrets.token_urlsafe(32)) if feed_warehouse_id else "",
                                    revision_actor=session.get("revision_mobile_user") or "Сайт",
-                                   edit_id=edit_id if editing else None)
+                                   edit_id=edit_id if editing else None))
+            if guaranteed_tab:
+                response.headers["Cache-Control"] = "no-store"
+                response.headers["Referrer-Policy"] = "no-referrer"
+            return response
 
     @site.app.route("/api/mobile/inventory-revision")
     @revision_access
@@ -615,7 +623,7 @@ def register_inventory_revision(site):
                         return error("Картку ревізії видалено.", 404)
                     return jsonify(ok=True, card=card(saved), replayed=True)
                 raise
-            return jsonify(ok=True, card=card(target))
+            return jsonify(ok=True, card=card(target), warehouse_id=part.warehouse_id)
 
     @site.app.route("/api/mobile/inventory-revision/export")
     @site.app.route("/admin/revision/export")

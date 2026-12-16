@@ -175,7 +175,8 @@ def register_revision_publication(site):
                 db.query(model).update({"storage_location": ""}, synchronize_session="fetch")
         rows = db.query(site.RevisionPart).order_by(site.RevisionPart.id).all()
         candidates = stock_candidates(db)
-        guaranteed_warehouse = publication_warehouse(db, True) if any(row.guaranteed for row in rows) else None
+        guaranteed_warehouse = publication_warehouse(db, True)
+        site.ensure_avtopro_feed_token(db, guaranteed_warehouse.id)
         for row in rows:
             lock_publication(db, row.id)
             db.refresh(row, with_for_update=True)

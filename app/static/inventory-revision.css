@@ -1,4 +1,7 @@
 #inventory-revision{min-width:0}
+.revision-product-actions{padding:12px;margin:10px 0;border:1px solid var(--line);border-radius:8px}
+.revision-product-actions .button-row{flex-wrap:wrap}
+.revision-dialog[data-mode="decrement"] .revision-fields{grid-template-columns:1fr}
 .revision-export-actions{flex-wrap:wrap;justify-content:flex-end}
 .revision-prom-form{display:grid;gap:16px;margin-bottom:20px;line-height:1.5}
 .revision-prom-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}

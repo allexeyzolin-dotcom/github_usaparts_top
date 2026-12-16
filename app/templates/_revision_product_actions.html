@@ -1,0 +1,13 @@
+{% macro revision_product_actions(key, card, show_number=false) %}
+  {% if card %}
+  <div class="stack revision-product-actions">
+    <strong>Ревізія{% if show_number %} · Картка №{{ card.id }}{% endif %}</strong>
+    <span>{{ card.qty }} шт. · ${{ card.price_usd }}</span>
+    <div class="button-row">
+      <button class="btn ghost small" type="button" data-revision-edit="{{ key }}">Редагувати картку ревізії</button>
+      <button class="btn ghost small" type="button" data-revision-add="{{ key }}">Додати кількість</button>
+      <button class="btn ghost small" type="button" data-revision-subtract="{{ key }}" {% if card.qty <= 0 %}disabled{% endif %}>Відняти кількість</button>
+    </div>
+  </div>
+  {% endif %}
+{% endmacro %}

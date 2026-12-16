@@ -401,7 +401,7 @@ def register_inventory_revision(site):
         if not isinstance(payload, dict):
             return error("Не вдалося прочитати картку.")
         action = payload.get("action", "create")
-        if action not in {"create", "increment", "update"}:
+        if action not in {"create", "increment", "decrement", "update"}:
             return error("Невідома дія.")
         try:
             request_id = str(UUID(str(payload.get("request_id", ""))))
@@ -422,7 +422,7 @@ def register_inventory_revision(site):
                     return error("Картку ревізії видалено.", 404)
                 return jsonify(ok=True, card=card(saved), replayed=True)
             target = None
-            if action in {"increment", "update"}:
+            if action in {"increment", "decrement", "update"}:
                 target_id = payload.get("target_id")
                 if type(target_id) is not int:
                     return error("Оберіть картку ревізії.")
@@ -430,7 +430,7 @@ def register_inventory_revision(site):
                 target = db.query(RevisionPart).filter_by(id=target_id).with_for_update().first()
                 if not target:
                     return error("Картку ревізії не знайдено.", 404)
-                if action == "increment" and target.part_key != values["part_key"]:
+                if action in {"increment", "decrement"} and target.part_key != values["part_key"]:
                     return error("Номер товару не збігається з вибраною карткою.")
                 if action == "update" and payload.get("version") != target.version:
                     return error("Картку вже змінено. Перезавантажте сторінку та повторіть редагування.", 409)
@@ -439,11 +439,24 @@ def register_inventory_revision(site):
                 if duplicates and payload.get("duplicate_action") != "new_card":
                     return error("Такий товар уже є в ревізії. Додати кількість чи створити нову картку?", 409,
                                  code="duplicate", duplicates=[card(row) for row in duplicates])
-            if action == "increment":
-                previous_qty = target.qty
-                if target.qty + values["qty"] > 2147483647:
+            previous_qty = target.qty if target else 0
+            previous_price = target.price_usd if target else None
+            publication = db.get(site.RevisionPublication, target.id) if target else None
+            previous_part = db.get(site.Part, publication.part_id) if publication else None
+            if action == "create" and not previous_part:
+                previous_part = site.find_part_prefill(db, values["part_number"], None)
+            if previous_part and not previous_part.is_deleted:
+                previous_qty_on_site = site.marketplaces.available(previous_part)
+                previous_site_price = previous_part.price_usd
+            else:
+                previous_qty_on_site, previous_site_price = previous_qty, previous_price
+            if action in {"increment", "decrement"}:
+                delta = values["qty"] if action == "increment" else -values["qty"]
+                if target.qty + delta > 2147483647:
                     return error("Завелика кількість товару.")
-                target.qty += values["qty"]
+                if target.qty + delta < 0:
+                    return error(f"У ревізії доступно лише {target.qty} шт.")
+                target.qty += delta
                 target.location = values["location"]
             else:
                 if target is None:
@@ -464,7 +477,12 @@ def register_inventory_revision(site):
             target.version = (target.version or 0) + 1
             db.flush()
             ensure_barcode(db, target)
-            site.publish_revision_part(db, target)
+            part = site.publish_revision_part(db, target)
+            site.marketplaces.queue_product_change(db, part, before_qty=previous_qty_on_site, before_price=previous_site_price)
+            if previous_site_price is not None and site.marketplaces.money(part.price_usd) != site.marketplaces.money(previous_site_price):
+                site.marketplaces.notify_price_change(db, part, previous_site_price, before_qty=previous_qty_on_site, context="Ревізія")
+            else:
+                site.queue_part_inventory_change(db, part, previous_qty_on_site, context_label="Ревізія")
             db.add(RevisionOperation(request_id=request_id, request_hash=fingerprint, part_id=target.id,
                                      actor=actor, action=action, qty_delta=target.qty - previous_qty, qty_after=target.qty))
             try:
@@ -554,4 +572,5 @@ def register_inventory_revision(site):
 
     from .prom_revision_export import register_prom_revision_export
     register_prom_revision_export(site, revision_access, valid_token, revision_export_records)
+    site.serialize_revision_card = card
     return RevisionPart, RevisionOperation

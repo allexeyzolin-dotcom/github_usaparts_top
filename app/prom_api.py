@@ -136,16 +136,25 @@ class PromClient:
         return data["product"]
 
     def stock(self, identifier, qty):
-        qty = quantity(qty)
-        data = self.request("POST", "/products/edit", payload=[{
-            "id": int(identifier), "quantity_in_stock": qty,
-            "presence": "available" if qty else "not_available"}])
+        return self.edit_product(identifier, qty=qty)
+
+    def edit_product(self, identifier, *, qty=None, price=None):
+        fields = {"id": int(identifier)}
+        if qty is not None:
+            qty = quantity(qty)
+            fields.update(quantity_in_stock=qty, presence="available" if qty else "not_available")
+        if price is not None:
+            price = money(price)
+            if price <= 0:
+                raise PromError("Ціна для Prom має бути більшою за нуль")
+            fields["price"] = float(price)
+        data = self.request("POST", "/products/edit", payload=[fields])
         identifiers = data.get("processed_ids")
         if not isinstance(identifiers, list):
-            raise PromError("Prom не повернув результат обробки залишку")
+            raise PromError("Prom не повернув результат оновлення товару")
         processed = {str(value) for value in identifiers}
         if data.get("errors") or (processed and str(identifier) not in processed):
-            raise PromError("Prom не підтвердив зміну залишку. Перевірте права запису й різновиди")
+            raise PromError("Prom не підтвердив зміну товару. Перевірте права запису й різновиди")
         # Real API returns [] with no errors for an unchanged product. Callers
         # must read back stock even when the API reports no processed IDs.
         return str(identifier) in processed

@@ -23,6 +23,7 @@ class FakeProm:
         self.products = {str(row["id"]): copy.deepcopy(row) for row in (products or [])}
         self.orders = orders or []
         self.writes = []
+        self.price_writes = []
 
     def pages(self, resource, **params):
         return iter(copy.deepcopy(list(self.products.values()) if resource == "products" else self.orders))
@@ -34,6 +35,14 @@ class FakeProm:
         self.writes.append((str(identifier), qty))
         row = self.products[str(identifier)]
         row.update(quantity_in_stock=qty, presence="available" if qty else "not_available")
+        return True
+
+    def edit_product(self, identifier, *, qty=None, price=None):
+        if qty is not None:
+            self.stock(identifier, qty)
+        if price is not None:
+            self.price_writes.append((str(identifier), price))
+            self.products[str(identifier)]["price"] = price
         return True
 
     def close(self):
@@ -113,6 +122,49 @@ class MarketplaceTests(unittest.TestCase):
         for value in [1.5, -1, "nan", None]:
             with self.assertRaises(PromError):
                 quantity(value)
+
+    def test_product_update_confirms_stock_and_price_in_existing_currency(self):
+        with self.sessions.begin() as db:
+            part = db.get(site.Part, 1)
+            part.qty, part.price_usd = 5, Decimal("12")
+            mp.queue_product_change(db, part, before_qty=3, before_price=10)
+        with self.sessions() as db:
+            self.assertEqual(mp.sync_product_changes(db, self.fake, datetime.utcnow()), 1)
+            self.assertEqual(db.query(mp.MODELS.ProductChange).count(), 0)
+        self.assertEqual(self.fake.writes, [(str(self.remote["id"]), 5)])
+        self.assertEqual(self.fake.price_writes, [(str(self.remote["id"]), Decimal("498.00"))])
+
+    def test_price_conflict_does_not_block_stock(self):
+        with self.sessions.begin() as db:
+            part = db.get(site.Part, 1)
+            part.qty, part.price_usd = 0, Decimal("12")
+            part.in_stock = False
+            mp.queue_product_change(db, part, before_qty=3, before_price=10)
+        self.fake.products[str(self.remote["id"])]["price"] = 475
+        with self.sessions() as db:
+            mp.sync_product_changes(db, self.fake, datetime.utcnow())
+            entry = db.query(mp.MODELS.ProductChange).one()
+            self.assertIsNone(entry.previous_qty)
+            self.assertEqual(entry.price_usd, Decimal("12.00"))
+        self.assertEqual(self.fake.writes, [(str(self.remote["id"]), 0)])
+        self.assertEqual(self.fake.price_writes, [])
+
+    def test_deletion_notification_and_prom_job_survive_site_card_removal(self):
+        with self.sessions.begin() as db, patch.object(site, "queue_telegram_message") as notify:
+            site.delete_master_card_everywhere(db, "OEM-01", include_revision=True)
+            self.assertIn("OEM-01", notify.call_args.args[1])
+            self.assertIn("3 → 0 шт.", notify.call_args.args[1])
+        now = datetime.utcnow()
+        with self.sessions() as db:
+            self.assertIsNone(db.get(site.Part, 1))
+            self.assertIsNone(db.query(mp.MODELS.Link).one().part_id)
+            with patch.object(self.fake, "edit_product", side_effect=PromError("Недоступно")):
+                self.assertEqual(mp.sync_product_changes(db, self.fake, now), 0)
+            self.assertEqual(db.query(mp.MODELS.ProductChange).one().attempts, 1)
+            self.assertEqual(mp.sync_product_changes(db, self.fake, now + timedelta(minutes=3)), 1)
+            self.assertEqual(db.query(mp.MODELS.ProductChange).count(), 0)
+        self.assertEqual(self.fake.product(self.remote["id"])["presence"], "not_available")
+        self.assertEqual(self.fake.writes, [(str(self.remote["id"]), 0)])
 
     def test_new_order_reserves_exactly_once_and_keeps_original_uah_total(self):
         row = self.raw()

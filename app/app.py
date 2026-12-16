@@ -1468,30 +1468,24 @@ def build_all_goods_cards(db, query_text: str = ""):
         )
         exemplar = active_parts[0] if active_parts else (related_parts[0] if related_parts else None)
 
-        name = normalize_text(
-            (template.name if template else exemplar.name if exemplar else "")
-        ).strip()
-        description = normalize_text(
-            (template.description if template else exemplar.description if exemplar else "")
-        ).strip()
-        brand = normalize_text(
-            (template.brand if template else exemplar.brand if exemplar else "")
-        ).strip()
+        template_qty = template_unassigned_qty(template)
+        revision_only = active_parts and not template_qty and all(part.revision_publication for part in active_parts)
+        details = exemplar if revision_only else (template or exemplar)
+        name = normalize_text(details.name if details else "").strip()
+        description = normalize_text(details.description if details else "").strip()
+        brand = normalize_text(details.brand if details else "").strip()
         barcode = normalize_text(
             (template.barcode if template else exemplar.barcode if exemplar else "")
         ).strip()
         cross_numbers = template_cross_numbers(template)
-        photo_url = primary_template_photo(template) if template else ""
+        photo_url = primary_template_photo(template) if template and not revision_only else ""
         if not photo_url and exemplar:
             photo_url = primary_part_photo(exemplar)
-        gallery = template_gallery_urls(template) if template else []
+        gallery = template_gallery_urls(template) if template and not revision_only else []
         if not gallery and exemplar:
             gallery = part_gallery_urls(exemplar)
-        youtube_url = normalize_text(
-            (template.youtube_url if template else exemplar.youtube_url if exemplar else "")
-        ).strip()
-        price_usd = float((template.price_usd if template else exemplar.price_usd if exemplar else 0) or 0)
-        template_qty = template_unassigned_qty(template)
+        youtube_url = normalize_text(details.youtube_url if details else "").strip()
+        price_usd = float((details.price_usd if details else 0) or 0)
         total_qty = template_qty + sum(int(part.qty or 0) for part in active_parts)
         warehouse_names = []
         assigned_warehouses = []
@@ -1507,6 +1501,7 @@ def build_all_goods_cards(db, query_text: str = ""):
                     "warehouseName": warehouse.name if warehouse else "",
                     "qty": int(part.qty or 0),
                     "isDeleted": bool(part.is_deleted),
+                    "revisionId": part.revision_publication.revision_id if part.revision_publication else None,
                 }
             )
 
@@ -10647,6 +10642,32 @@ def admin_parts():
             db.commit()
 
         news = db.query(NewsFeed).order_by(desc(NewsFeed.created_at)).limit(12).all()
+        revision_cards = {}
+        if show_all_goods:
+            for item in all_goods:
+                entries = []
+                for stock in item["assignedWarehouses"]:
+                    if stock.get("revisionId"):
+                        row = db.get(RevisionPart, stock["revisionId"])
+                        if row:
+                            key = f"revision-{row.id}"
+                            entries.append(key)
+                            revision_cards[key] = serialize_revision_card(row)
+                item["revisionEditorKeys"] = entries
+                if not entries:
+                    source = find_part_template(db, item["partNumber"]) or find_part_prefill(db, item["partNumber"], None)
+                    if source:
+                        key = f"product-{item['partNumber']}"
+                        item["revisionCreateKey"] = key
+                        revision_cards[key] = serialize_revision_card(source, "template" if isinstance(source, PartTemplate) else "part")
+        else:
+            for part in parts:
+                if part.revision_publication:
+                    row = db.get(RevisionPart, part.revision_publication.revision_id)
+                    if row:
+                        revision_cards[f"revision-{row.id}"] = serialize_revision_card(row)
+                else:
+                    revision_cards[f"product-{part.id}"] = serialize_revision_card(part, "part")
         return render_template(
             "admin_parts.html",
             warehouses=warehouses,
@@ -10662,6 +10683,9 @@ def admin_parts():
             focus_number=focus_number,
             parts_photo_csrf=session.setdefault("parts_photo_csrf", secrets.token_urlsafe(32)),
             parts_delete_csrf=session.setdefault("parts_delete_csrf", secrets.token_urlsafe(32)),
+            revision_cards=revision_cards,
+            revision_token=session.setdefault("revision_token", secrets.token_urlsafe(32)),
+            revision_warehouse_id=revision_warehouse_setting(db),
         )
     finally:
         db.close()
@@ -10796,7 +10820,10 @@ def delete_master_card_everywhere(db, part_number: str, *, include_revision=Fals
         if revision_ids:
             matches |= Part.id.in_(db.query(RevisionPublication.part_id)
                                    .filter(RevisionPublication.revision_id.in_(revision_ids)).statement)
-    part_ids = [key for key, in db.query(Part.id).filter(matches).order_by(Part.id).with_for_update()]
+    parts = db.query(Part).filter(matches).order_by(Part.id).with_for_update().all()
+    part_ids = [part.id for part in parts]
+    if include_revision:
+        marketplaces.queue_product_deletion(db, normalized, parts, templates)
     clear_part_relationships(db, part_ids)
     if part_ids:
         db.query(Part).filter(Part.id.in_(part_ids)).delete(synchronize_session=False)
@@ -11700,6 +11727,8 @@ def admin_part_autosave():
                 return default
 
         warehouse_value = normalize_text(request.form.get("warehouse_id") or "all").strip().lower()
+        if warehouse_value and warehouse_value == revision_warehouse_setting(db):
+            return jsonify(ok=False, error="revision_edit", message="Редагуйте залишок кнопками картки ревізії."), 409
         raw_name = request.form.get("name")
         raw_description = request.form.get("description")
         raw_brand = request.form.get("brand")
@@ -11712,6 +11741,8 @@ def admin_part_autosave():
         brand = normalize_text(raw_brand or "").strip()
         producer_type = producer_type_label(raw_type or "OEM")
         price_usd = to_float(raw_price, 0)
+        if not 0 <= price_usd <= 9999999999.99:
+            return jsonify(ok=False, error="invalid_price", message="Вкажіть коректну ціну в USD."), 400
         qty = to_int(request.form.get("qty"), 0)
         youtube_url = normalize_text(raw_youtube or "").strip()
         existing_template = find_part_template(db, part_number)
@@ -11748,6 +11779,9 @@ def admin_part_autosave():
             .order_by(Part.id.asc())
             .all()
         )
+        before_parts = {part.id: (marketplaces.available(part), part.price_usd) for part in active_parts
+                        if not part.revision_publication}
+        selected_part = None
 
         if warehouse_value in {"", "all"}:
             template.unassigned_qty = qty
@@ -11834,7 +11868,14 @@ def admin_part_autosave():
                 reason="Збережено зміни через автозапис",
             )
 
-        apply_template_to_parts(db, template)
+        updated_parts = apply_template_to_parts(db, template)
+        for part in updated_parts:
+            if part.id not in before_parts and part is not selected_part:
+                continue
+            before_qty, before_price = before_parts.get(part.id, (0, None))
+            marketplaces.queue_product_change(db, part, before_qty=before_qty, before_price=before_price)
+            if before_price is not None:
+                marketplaces.notify_price_change(db, part, before_price, context="Товари")
         db.commit()
 
         cards = build_all_goods_cards(db, part_number)
@@ -11876,6 +11917,9 @@ def create_part():
         warehouse = None
         warehouse_id = None
         if warehouse_value and warehouse_value != "all":
+            if warehouse_value == revision_warehouse_setting(db):
+                flash("Скористайтесь кнопкою «Додати в ревізію» у картці товару.", "error")
+                return redirect(url_for("admin_parts", warehouse_id="all"))
             warehouse_id = int(warehouse_value)
             warehouse = db.get(Warehouse, warehouse_id)
             if not warehouse:
@@ -12155,6 +12199,7 @@ def update_part(part_id):
             flash("Цю картку створено в ревізії. Редагуйте її у вкладці «Ревізія».", "info")
             return redirect(url_for("admin_inventory_revision"))
         before_qty = int(part.qty or 0)
+        before_price = part.price_usd
         before_part_number = normalize_text(part.part_number or "").strip().upper()
 
         new_part_number = request.form.get("part_number", part.part_number).strip().upper() or part.part_number
@@ -12185,7 +12230,13 @@ def update_part(part_id):
         requested_brand = request.form.get("brand", part.brand).strip()
         requested_type = producer_type_label(request.form.get("producer_type", part.producer_type))
         requested_description = request.form.get("description", part.description).strip()
-        requested_price = float(request.form.get("price_usd", part.price_usd) or 0)
+        try:
+            requested_price = float(request.form.get("price_usd", part.price_usd) or 0)
+        except ValueError:
+            requested_price = -1
+        if not 0 <= requested_price <= 9999999999.99:
+            flash("Вкажіть коректну ціну в USD.", "error")
+            return redirect(url_for("admin_parts", warehouse_id=part.warehouse_id))
         requested_qty = int(request.form.get("qty", part.qty) or 0)
         part.name = requested_name
         part.brand = requested_brand
@@ -12278,6 +12329,8 @@ def update_part(part_id):
                 reason="Збережено зміни у картці товару",
             )
         flash_news(db, "parts", "Оновлено товар", f"Товар {part.part_number} оновлено.", "info")
+        marketplaces.queue_product_change(db, part, before_qty=before_qty, before_price=before_price)
+        marketplaces.notify_price_change(db, part, before_price, context="Товари")
         db.commit()
         flash("Картку товару оновлено", "success")
         return redirect(url_for("admin_parts", warehouse_id=part.warehouse_id))
@@ -12321,6 +12374,9 @@ def delete_part(part_id):
         if not part:
             flash("Товар не знайдено", "error")
             return redirect(url_for("admin_parts"))
+        if part.revision_publication:
+            flash("Зменшіть залишок у картці ревізії або скористайтесь повним видаленням товару.", "error")
+            return redirect(url_for("admin_parts", warehouse_id=part.warehouse_id))
         confirm_text = (request.form.get("confirm_text") or "").strip().lower()
         if confirm_text not in {"так", "tak", "с‚р°рє"}:
             flash('Для видалення потрібно ввести "так"', "error")
@@ -12331,6 +12387,7 @@ def delete_part(part_id):
         part.qty = 0
         part.in_stock = False
         part.updated_at = now()
+        marketplaces.queue_product_change(db, part, before_qty=before_qty)
         queue_part_inventory_change(
             db,
             part,

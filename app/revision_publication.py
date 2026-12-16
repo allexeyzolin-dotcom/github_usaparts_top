@@ -24,16 +24,20 @@ def register_revision_publication(site):
     site.Part.revision_publication = relationship(
         RevisionPublication, uselist=False, cascade="all, delete-orphan", lazy="selectin")
 
+    def warehouse_setting(db):
+        row = db.query(site.ApiSetting).filter_by(setting_key=WAREHOUSE_SETTING).first()
+        return row.setting_value if row else ""
+
     def publication_warehouse(db):
         # All workers share one managed warehouse. Never adopt a user's warehouse by name.
-        setting = db.query(site.ApiSetting).filter_by(setting_key=WAREHOUSE_SETTING).first()
-        warehouse = db.get(site.Warehouse, int(setting.setting_value)) if setting and setting.setting_value.isdigit() else None
+        setting = warehouse_setting(db)
+        warehouse = db.get(site.Warehouse, int(setting)) if setting.isdigit() else None
         if warehouse is not None:
             return warehouse
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 726576660002})
-        setting = db.query(site.ApiSetting).filter_by(setting_key=WAREHOUSE_SETTING).first()
-        warehouse = db.get(site.Warehouse, int(setting.setting_value)) if setting and setting.setting_value.isdigit() else None
+        setting = warehouse_setting(db)
+        warehouse = db.get(site.Warehouse, int(setting)) if setting.isdigit() else None
         if warehouse is None:
             name = "Ревізія"
             suffix = 1
@@ -193,6 +197,7 @@ def register_revision_publication(site):
                 part.in_stock = row.qty > 0
 
     site.RevisionPublication = RevisionPublication
+    site.revision_warehouse_setting = warehouse_setting
     site.publish_revision_part = publish
     site.lock_revision_publication = lock_publication
     site.publish_existing_revision_parts = backfill

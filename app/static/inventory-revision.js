@@ -70,24 +70,28 @@
       request_id: requestId(), duplicate_action: duplicateAction };
     form.reset();
     textFields.forEach(field => { form.elements[field].value = data[field] ?? (field === 'producer_type' ? 'OEM' : field === 'price_usd' ? '0' : ''); });
-    form.elements.part_number.value ||= input.value.trim().toUpperCase();
+    form.elements.part_number.value ||= input?.value.trim().toUpperCase() || '';
     form.elements.photo_urls.value = (data.photo_urls || []).join('\n');
     form.elements.qty.value = action === 'update' ? data.qty : 1;
     form.elements.qty.min = action === 'update' ? '0' : '1';
     const increment = action === 'increment';
+    const decrement = action === 'decrement';
+    const adjusting = increment || decrement;
+    form.elements.qty.max = decrement ? String(data.qty) : '2147483647';
     editor.dataset.mode = action;
-    form.querySelectorAll('.revision-fields > label').forEach(label => { label.hidden = increment && !label.querySelector('[name="qty"], [name="location"]'); });
-    form.querySelectorAll('input, textarea').forEach(element => { element.readOnly = increment && !['qty', 'location'].includes(element.name); });
-    document.getElementById('revision-photo-files').disabled = increment;
-    document.getElementById('revision-editor-title').textContent = increment ? 'Додати кількість' : action === 'update' ? 'Редагувати картку ревізії' : 'Нова картка ревізії';
-    document.getElementById('revision-editor-help').textContent = increment
-      ? `Картка #${data.id}: зараз ${data.qty} шт. Введіть, скільки додатково знайшли.`
+    form.querySelectorAll('.revision-fields > label').forEach(label => { label.hidden = adjusting && !label.querySelector('[name="qty"], [name="location"]'); });
+    form.querySelectorAll('input, textarea').forEach(element => { element.readOnly = adjusting && !['qty', 'location'].includes(element.name); });
+    document.getElementById('revision-photo-files').disabled = adjusting;
+    const actionLabel = decrement ? 'Відняти кількість' : 'Додати кількість';
+    document.getElementById('revision-editor-title').textContent = adjusting ? actionLabel : action === 'update' ? 'Редагувати картку ревізії' : 'Нова картка ревізії';
+    document.getElementById('revision-editor-help').textContent = adjusting
+      ? `${data.part_number} · у ревізії ${data.qty} шт. Введіть, скільки ${decrement ? 'відняти' : 'додати'}.`
       : action === 'update' ? data.issues?.join(' ') || 'Вкажіть актуальну загальну кількість товару в цій картці.'
       : 'Вкажіть кількість, яку фактично знайшли. Картку буде збережено в окремій базі ревізії.';
-    saveButton.textContent = increment ? 'Додати кількість' : 'Зберегти перевірений товар';
+    saveButton.textContent = adjusting ? actionLabel : 'Зберегти перевірений товар';
     saveStatus.textContent = ''; previewPhotos(); editor.showModal();
-    document.getElementById('revision-photo-preview').hidden = increment;
-    (increment || action === 'update' || data.name ? form.elements.qty : form.elements.name).focus();
+    document.getElementById('revision-photo-preview').hidden = adjusting;
+    (adjusting || action === 'update' || data.name ? form.elements.qty : form.elements.name).focus();
   }
 
   async function useCard(item) {
@@ -139,20 +143,22 @@
       searchStatus.textContent = results.hidden ? 'Збігів немає. Натисніть «Створити картку», щоб додати товар вручну.' : 'Оберіть картку або створіть нову. Основна база використовується для підказок.';
     } catch (err) { if (err.name !== 'AbortError') searchStatus.textContent = err.message; }
   }
-  input.addEventListener('input', () => {
+  input?.addEventListener('input', () => {
     clearTimeout(searchTimer); controller?.abort(); results.hidden = true;
     if (input.value.trim().length < 3) { searchStatus.textContent = 'Введіть щонайменше 3 символи для пошуку.'; return; }
     searchTimer = setTimeout(search, 250);
   });
-  input.addEventListener('keydown', event => {
+  input?.addEventListener('keydown', event => {
     if (event.key === 'ArrowDown') { const first = results.querySelector('button'); if (!results.hidden && first) { event.preventDefault(); first.focus(); } }
     if (event.key === 'Escape') results.hidden = true;
   });
-  document.getElementById('revision-search-form').addEventListener('submit', event => {
+  document.getElementById('revision-search-form')?.addEventListener('submit', event => {
     event.preventDefault(); openEditor({ part_number: input.value.trim().toUpperCase() });
   });
-  root.querySelectorAll('[data-revision-add]').forEach(button => button.addEventListener('click', () => openEditor(pageCards[Number(button.dataset.revisionAdd)], 'increment')));
-  root.querySelectorAll('[data-revision-edit]').forEach(button => button.addEventListener('click', () => openEditor(pageCards[Number(button.dataset.revisionEdit)], 'update')));
+  root.querySelectorAll('[data-revision-add]').forEach(button => button.addEventListener('click', () => openEditor(pageCards[button.dataset.revisionAdd], 'increment')));
+  root.querySelectorAll('[data-revision-edit]').forEach(button => button.addEventListener('click', () => openEditor(pageCards[button.dataset.revisionEdit], 'update')));
+  root.querySelectorAll('[data-revision-subtract]').forEach(button => button.addEventListener('click', () => openEditor(pageCards[button.dataset.revisionSubtract], 'decrement')));
+  root.querySelectorAll('[data-revision-create]').forEach(button => button.addEventListener('click', () => openEditor(pageCards[button.dataset.revisionCreate])));
   root.querySelectorAll('.revision-print-form').forEach(printForm => printForm.addEventListener('submit', event => {
     const defaultQty = Math.min(Math.max(Number(printForm.dataset.defaultQty) || 1, 1), 1000);
     const answer = window.prompt('Кількість етикеток для друку (від 1 до 1000):', String(defaultQty));
@@ -214,13 +220,17 @@
         if (!response.ok || !data.ok) throw new Error(data.error || 'Не вдалося зберегти товар.');
         saveStatus.textContent = 'Збережено. Перевірена наявність.';
         const destination = new URL(window.location.href);
-        destination.searchParams.delete('edit');
+        if (root.dataset.products && payload.action === 'create') {
+          destination.searchParams.set('warehouse_id', 'all');
+          destination.searchParams.set('q', data.card.part_number);
+          destination.searchParams.set('edit', data.card.part_number);
+        } else if (!root.dataset.products) destination.searchParams.delete('edit');
         window.location.assign(destination.pathname + destination.search);
         return;
       }
     } catch (err) { saveStatus.textContent = err.message || 'Не вдалося зберегти товар. Спробуйте ще раз.'; }
     finally { busy = false; saveButton.disabled = false; }
   });
-  const requestedCard = pageCards.find(item => String(item.id) === root.dataset.editId);
+  const requestedCard = Object.values(pageCards).find(item => String(item.id) === root.dataset.editId);
   if (requestedCard) openEditor(requestedCard, 'update');
 })();

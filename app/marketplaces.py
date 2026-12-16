@@ -94,6 +94,156 @@ def available(part):
     return max(int(part.qty or 0), 0) if part and part.in_stock and not part.is_deleted else 0
 
 
+def queue_product_change(db, part, *, before_qty, before_price=None, deleted=False):
+    qty_changed = deleted or before_qty != available(part)
+    price_changed = not deleted and before_price is not None and money(before_price) != money(part.price_usd)
+    if not qty_changed and not price_changed:
+        return
+    links = db.query(MODELS.Link).filter_by(part_id=part.id).order_by(MODELS.Link.id).with_for_update().all()
+    for link in links:
+        entry = db.get(MODELS.ProductChange, link.id)
+        if entry is None:
+            entry = MODELS.ProductChange(link_id=link.id, part_id=part.id, sku=link.sku)
+            db.add(entry)
+        entry.part_id = part.id
+        entry.deleted = deleted
+        if qty_changed and entry.previous_qty is None:
+            entry.previous_qty = int(before_qty or 0)
+        if deleted:
+            entry.previous_price = entry.previous_usd = entry.price_usd = entry.attempted_price = None
+        elif price_changed:
+            if entry.price_usd is None:
+                entry.previous_price = link.price
+                entry.previous_usd = money(before_price)
+            entry.price_usd = money(part.price_usd)
+        entry.attempts = 0
+        entry.next_attempt_at = datetime.utcnow()
+
+
+def queue_product_deletion(db, number, parts, templates):
+    if not parts and not templates:
+        return
+    for part in parts:
+        queue_product_change(db, part, before_qty=available(part), deleted=True)
+    units = sum(available(part) for part in parts) + sum(SITE.template_unassigned_qty(row) for row in templates)
+    title = next((part.name for part in parts if not part.is_deleted and part.name), "")
+    if not title and templates:
+        title = templates[0].name
+    SITE.queue_telegram_message(db, "\n".join(filter(None, [
+        "Товар видалено з сайту", number, title, f"Залишок: {units} → 0 шт.",
+    ])))
+
+
+def notify_price_change(db, part, before_price, *, before_qty=None, context=""):
+    before, after = money(before_price), money(part.price_usd)
+    if before == after:
+        return
+    lines = [context, part.part_number, part.name, f"Ціна: ${before:.2f} → ${after:.2f}"]
+    if before_qty is not None:
+        lines.append(f"Залишок: {before_qty} → {available(part)} шт.")
+    location = SITE.location_line(part)
+    if location:
+        lines.append(location)
+    SITE.queue_telegram_message(db, "\n".join(filter(None, lines)))
+
+
+def target_product_price(entry, remote):
+    currency = str(remote.get("currency") or "").upper()
+    if entry.previous_usd and entry.previous_price:
+        return money(entry.price_usd * entry.previous_price / entry.previous_usd)
+    if currency in {"UAH", "грн".upper(), "₴"}:
+        return money(entry.price_usd * Decimal(str(SITE.DEFAULT_UAH_RATE)))
+    if currency == "USD":
+        return money(entry.price_usd)
+    raise PromError("Для цієї валюти відсутня попередня ціна для перерахунку")
+
+
+def sync_product_changes(db, client, now):
+    sent = 0
+    due = [key for key, in db.query(MODELS.ProductChange.link_id)
+           .filter(MODELS.ProductChange.next_attempt_at <= now)
+           .order_by(MODELS.ProductChange.next_attempt_at, MODELS.ProductChange.link_id).limit(100)]
+    for link_id in due:
+        link = db.query(MODELS.Link).filter_by(id=link_id).with_for_update().one()
+        entry = db.get(MODELS.ProductChange, link_id, populate_existing=True)
+        if entry is None or entry.next_attempt_at > now:
+            db.rollback()
+            continue
+        # A remap supersedes changes for the formerly linked site card.
+        if (entry.deleted and link.part_id not in {None, entry.part_id}) or (not entry.deleted and link.part_id != entry.part_id):
+            db.delete(entry)
+            db.commit()
+            continue
+        part = db.get(SITE.Part, entry.part_id) if not entry.deleted else None
+        try:
+            if not entry.deleted and not part:
+                raise PromError("Картку сайту не знайдено. Перевірте відповідник.")
+            remote = client.product(link.remote_id)
+            if str(remote.get("id") or "") != link.remote_id or sku_key(remote.get("sku")) != sku_key(entry.sku):
+                raise PromError("Артикул картки Prom змінено. Перевірте відповідник.")
+            if remote.get("status") in {"deleted", "deleted_by_moderator"} or (remote.get("status") == "draft" and not entry.deleted):
+                if not entry.deleted:
+                    raise PromError("Картка Prom неактивна.")
+                db.delete(entry)
+                db.commit()
+                continue
+            qty = 0 if entry.deleted else available(part) if entry.previous_qty is not None else None
+            errors = []
+            price = None
+            if entry.price_usd is not None:
+                try:
+                    price = target_product_price(entry, remote)
+                    if price <= 0:
+                        raise PromError("Ціна для Prom має бути більшою за нуль.")
+                    if money(remote.get("price")) not in {price, entry.previous_price, entry.attempted_price}:
+                        raise PromError("Ціну змінено на Prom. Перевірте ціну картки.")
+                except PromError as exc:
+                    errors.append(str(exc))
+                    price = None
+            remote_qty = quantity(remote["quantity_in_stock"]) if remote.get("quantity_in_stock") is not None else None
+            expected_presence = "available" if qty else "not_available"
+            if qty is not None and not entry.deleted and remote_qty not in {qty, entry.previous_qty, link.synced_qty, entry.attempted_qty}:
+                errors.append("Залишок змінено на Prom. Звірте джерело кількості.")
+                qty = None
+            needs_stock = qty is not None and (remote_qty != qty or remote.get("presence") != expected_presence)
+            needs_price = price is not None and money(remote.get("price")) != price
+            if needs_stock or needs_price:
+                if needs_stock:
+                    entry.attempted_qty = qty
+                if needs_price:
+                    entry.attempted_price = price
+                client.edit_product(link.remote_id, qty=qty if needs_stock else None, price=price if needs_price else None)
+                remote = client.product(link.remote_id)
+            if qty is not None:
+                if remote.get("quantity_in_stock") is None or quantity(remote["quantity_in_stock"]) != qty or remote.get("presence") != expected_presence:
+                    errors.append("Prom ще не підтвердив залишок.")
+                else:
+                    link.remote_qty, link.presence = qty, expected_presence
+                    link.synced_qty, link.stock_ready = qty, not entry.deleted
+                    link.last_stock_at = now
+                    entry.previous_qty = entry.attempted_qty = None
+            if price is not None:
+                if money(remote.get("price")) != price:
+                    errors.append("Prom ще не підтвердив ціну.")
+                else:
+                    link.price = price
+                    entry.previous_price = entry.previous_usd = entry.price_usd = entry.attempted_price = None
+            if errors:
+                raise PromError(" ".join(errors))
+            if qty is not None or link.stock_ready:
+                link.issue = ""
+            log(db, f"Оновлено товар {link.sku} у Prom",
+                "Немає в наявності" if entry.deleted else "Зміни товару підтверджено.", level="success")
+            db.delete(entry)
+            sent += 1
+        except PromError as exc:
+            link.issue = str(exc)
+            entry.attempts += 1
+            entry.next_attempt_at = now + timedelta(minutes=min(2 ** min(entry.attempts, 5), 30))
+        db.commit()
+    return sent
+
+
 def catalog(db, client, end, full=False):
     params = {}
     previous = setting(db, "prom_catalog_cursor")
@@ -124,6 +274,7 @@ def catalog(db, client, end, full=False):
         for key in {sku_key(part.part_number), sku_key(part.part_number_export)} - {""}:
             candidates[key].append(part)
     links = db.query(MODELS.Link).all()
+    retiring = {key for key, in db.query(MODELS.ProductChange.link_id).filter_by(deleted=True)}
     sku_counts = defaultdict(int)
     assigned = {link.part_id for link in links if link.part_id}
     for link in links:
@@ -132,7 +283,7 @@ def catalog(db, client, end, full=False):
     for link in links:
         key = sku_key(link.sku)
         options = candidates.get(key, [])
-        if not link.part_id and len(options) == 1 and sku_counts[key] == 1 and options[0].id not in assigned:
+        if not link.part_id and link.id not in retiring and len(options) == 1 and sku_counts[key] == 1 and options[0].id not in assigned:
             part = options[0]
             link.part_id = part.id
             assigned.add(part.id)
@@ -526,7 +677,8 @@ def sync_orders(db, client, end):
 
 def sync_stock(db, client, *, part_id=None):
     sent = 0
-    query = db.query(MODELS.Link).filter_by(stock_ready=True)
+    query = db.query(MODELS.Link).filter_by(stock_ready=True).filter(~MODELS.Link.id.in_(
+        db.query(MODELS.ProductChange.link_id).filter(MODELS.ProductChange.previous_qty.is_not(None)).statement))
     if part_id is not None:
         query = query.filter_by(part_id=part_id)
     for link in query.order_by(MODELS.Link.id).all():
@@ -707,7 +859,9 @@ def run_sync(kind="sync"):
         else:
             products, matched = catalog(db, client, end, full=kind == "catalog")
             orders = sync_orders(db, client, end)
-            sent = sync_stock(db, client) if setting(db, "prom_stock", "1") == "1" else 0
+            sent = 0
+            if setting(db, "prom_stock", "1") == "1":
+                sent = sync_product_changes(db, client, end) + sync_stock(db, client)
             deliver_notifications(db)
         run = db.get(MODELS.Run, run_id)
         run.status = "success"
@@ -759,7 +913,10 @@ def scheduler_loop():
             SITE.app.logger.warning("Prom waybill synchronization failed")
         try:
             with SITE.SessionLocal() as db:
-                enabled = setting(db, "prom_auto") == "1"
+                pending = (setting(db, "prom_connected") == "1" and setting(db, "prom_stock", "1") == "1"
+                           and db.query(MODELS.ProductChange.link_id)
+                           .filter(MODELS.ProductChange.next_attempt_at <= datetime.utcnow()).first())
+                enabled = setting(db, "prom_auto") == "1" or bool(pending)
                 interval = max(120, min(3600, int(setting(db, "prom_interval", "120"))))
                 last = db.query(MODELS.Run).order_by(MODELS.Run.id.desc()).first()
                 retry = utc_date(setting(db, "prom_retry_after")) if setting(db, "prom_failures", "0") != "0" else None
@@ -829,6 +986,21 @@ def install(app, site):
         modified_at = Column(DateTime, nullable=True)
         updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
+    class ProductChange(site.Base):
+        __tablename__ = "prom_product_changes"
+        link_id = Column(Integer, ForeignKey("prom_product_links.id", ondelete="CASCADE"), primary_key=True)
+        part_id = Column(Integer, nullable=False)
+        sku = Column(String(255), nullable=False)
+        deleted = Column(Boolean, default=False, nullable=False)
+        previous_qty = Column(Integer)
+        attempted_qty = Column(Integer)
+        previous_price = Column(Numeric(14, 2))
+        attempted_price = Column(Numeric(14, 2))
+        previous_usd = Column(Numeric(14, 2))
+        price_usd = Column(Numeric(14, 2))
+        attempts = Column(Integer, default=0, nullable=False)
+        next_attempt_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
     class Waybill(site.Base):
         __tablename__ = "prom_waybills"
         order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), primary_key=True)
@@ -861,7 +1033,7 @@ def install(app, site):
         started_at = Column(DateTime, default=datetime.utcnow, nullable=False)
         finished_at = Column(DateTime, nullable=True)
 
-    MODELS = SimpleNamespace(Link=Link, OrderState=OrderState, Waybill=Waybill, Event=Event, Run=Run)
+    MODELS = SimpleNamespace(Link=Link, OrderState=OrderState, ProductChange=ProductChange, Waybill=Waybill, Event=Event, Run=Run)
 
     @app.template_filter("mp_time")
     def marketplace_time(value):

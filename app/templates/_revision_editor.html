@@ -1,0 +1,33 @@
+<dialog id="revision-editor" class="revision-dialog" aria-labelledby="revision-editor-title">
+  <form id="revision-card-form">
+    <div class="revision-dialog-head"><h2 id="revision-editor-title">Нова картка ревізії</h2><button type="button" class="btn ghost small" data-close-editor aria-label="Закрити картку">✕</button></div>
+    <p id="revision-editor-help" class="helper-note"></p>
+    <div class="revision-fields">
+      <label>Номер товару<input name="part_number" maxlength="255" required></label>
+      <label>Фактична кількість, шт.<input name="qty" type="number" min="1" max="2147483647" step="1" value="1" required></label>
+      <label class="revision-wide">Назва товару<input name="name" maxlength="500" required></label>
+      <label>Бренд<input name="brand" maxlength="255"></label>
+      <label>Тип виробника<input name="producer_type" maxlength="32" value="OEM" list="revision-producer-types"></label>
+      {{ condition_field(allow_inference=true) }}
+      <label>Ціна, USD<input name="price_usd" type="number" min="0" max="9999999999.99" step="0.01" value="0" required></label>
+      <label>Штрихкод<input name="barcode" maxlength="255" placeholder="Автоматично при збереженні"><span class="helper-note">Якщо поле порожнє, штрихкод присвоїться автоматично.</span></label>
+      <label>Склад (назва)<input name="warehouse_name" maxlength="255"></label>
+      <label>Місце на складі *<input name="location" maxlength="255" data-storage-location required autocomplete="off"><small>При збігу OEM картка переходить у ревізію без додавання складських залишків. Місце передається в замовлення та на видачу.</small></label>
+      <label class="revision-wide">Опис / примітка<textarea name="description" maxlength="20000" rows="3"></textarea></label>
+      <label class="revision-wide">Додати фото<input id="revision-photo-files" type="file" accept="image/jpeg,image/png,image/webp" multiple><span class="helper-note">JPG, PNG або WebP, до 10 МБ на фото.</span></label>
+      <label class="revision-wide">Посилання на фото (кожне з нового рядка)<textarea name="photo_urls" rows="2"></textarea></label>
+      <div id="revision-photo-preview" class="revision-photo-preview revision-wide"></div>
+      <label>Відео YouTube<input name="youtube_url" type="url" maxlength="500"></label>
+      <label>Додаткові номери<textarea name="cross_numbers" maxlength="5000" rows="2"></textarea></label>
+    </div>
+    <datalist id="revision-producer-types"><option value="OEM"><option value="Aftermarket"></datalist>
+    <p id="revision-save-status" class="revision-status" role="status"></p>
+    <div class="revision-dialog-actions"><button type="button" class="btn ghost" data-close-editor>Скасувати</button><button id="revision-save" class="btn primary" type="submit">Зберегти перевірений товар</button></div>
+  </form>
+</dialog>
+
+<dialog id="revision-choice" class="revision-dialog revision-choice" aria-labelledby="revision-choice-title">
+  <h2 id="revision-choice-title"></h2><p id="revision-choice-text"></p>
+  <div id="revision-choice-items"></div><div id="revision-choice-actions" class="revision-dialog-actions"></div>
+</dialog>
+<script defer src="{{ url_for('static', filename='inventory-revision.js') }}?v=20261216-1"></script>

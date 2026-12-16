@@ -106,6 +106,27 @@ class InventoryRevisionTests(unittest.TestCase):
         self.assertIn("<dd>$915.00</dd>", response.text)
         self.assertIn("37\u202f972.50 ₴", response.text)
 
+    def test_products_editor_decrements_revision_stock_and_keeps_the_card_at_zero(self):
+        self.login()
+        created = self.save(qty="2").json["card"]
+        page = self.client.get("/admin/parts?warehouse_id=all&q=REV-001&edit=REV-001")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(f'data-revision-edit="revision-{created["id"]}"', page.text)
+        self.assertIn(f'data-revision-subtract="revision-{created["id"]}"', page.text)
+        fields = {"action": "decrement", "target_id": created["id"]}
+        self.assertEqual(self.save(fields, qty="3").status_code, 400)
+        with patch.object(site, "queue_part_inventory_change") as notice:
+            result = self.save(fields, qty="2")
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json["card"]["qty"], 0)
+            self.assertEqual(notice.call_args.args[2], 2)
+        with self.sessions() as db:
+            publication = db.get(site.RevisionPublication, created["id"])
+            published = db.get(site.Part, publication.part_id)
+            self.assertEqual(published.qty, 0)
+            self.assertFalse(published.in_stock)
+            self.assertFalse(published.is_deleted)
+
     def test_quality_tab_lists_incomplete_cards_and_both_prices_that_block_feed(self):
         self.login()
         complete = {"brand": "VAG", "description": "Стан перевірено", "photo_urls": ["https://example.test/test.jpg"]}

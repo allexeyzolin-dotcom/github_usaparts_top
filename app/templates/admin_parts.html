@@ -4,7 +4,12 @@
 {% from '_part_seo_editor.html' import product_seo_editor with context %}
 {% from '_part_media_editor.html' import media_editor %}
 {% from '_location_badge.html' import location_badge %}
+{% from '_revision_product_actions.html' import revision_product_actions %}
 {% block admin_content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='inventory-revision.css') }}?v=20261216-1">
+<section id="inventory-revision" data-products="1"
+         data-save-url="{{ url_for('inventory_revision_save') }}" data-upload-url="{{ url_for('inventory_revision_photos') }}" data-token="{{ revision_token }}">
+<script type="application/json" id="revision-page-cards">{{ revision_cards|tojson }}</script>
 <div class="panel-header">
   <div>
     <h2>Запчастини</h2>
@@ -63,7 +68,7 @@
       <label class="field-label">Склад</label>
       <select name="warehouse_id" id="create-warehouse-id" required>
         <option value="all" style="color:#b91c1c;font-weight:700">Всі товари</option>
-        {% for warehouse in warehouses %}
+        {% for warehouse in warehouses if warehouse.id|string != revision_warehouse_id %}
         <option value="{{ warehouse.id }}" {% if selected_warehouse and selected_warehouse.id == warehouse.id %}selected{% endif %}>{{ warehouse.name }}</option>
         {% endfor %}
       </select>
@@ -202,13 +207,16 @@
         </div>
 
         <div class="{% if item.partNumber != focus_number %}hidden {% endif %}part-editor-block goods-editor-block" data-goods-editor data-auto-open="{{ '1' if item.partNumber == focus_number else '0' }}">
+          {% for key in item.revisionEditorKeys %}{{ revision_product_actions(key, revision_cards[key], item.revisionEditorKeys|length > 1) }}{% endfor %}
+          {% if item.revisionCreateKey %}<div class="button-row"><button type="button" class="btn ghost small" data-revision-create="{{ item.revisionCreateKey }}">Додати в ревізію</button></div>{% endif %}
+          {% if not item.revisionEditorKeys or item.templateQty or item.assignedWarehouses|rejectattr('revisionId')|list %}
           <form class="stack part-form-vertical goods-autosave-form" data-autosave-form data-autosave-url="{{ url_for('admin_part_autosave') }}" data-assigned='{{ item.assignedWarehouses|tojson }}' data-template-qty="{{ item.templateQty|default(0) }}" data-template-location="{{ item.storageLocation }}">
             <input type="hidden" name="part_number" value="{{ item.partNumber }}">
 
             <label class="field-label">Склад</label>
             <select name="warehouse_id" data-warehouse-select>
               <option value="all" style="color:#b91c1c;font-weight:700" {% if item.primaryWarehouseId == 'all' %}selected{% endif %}>Всі товари</option>
-              {% for warehouse in warehouses %}
+              {% for warehouse in warehouses if warehouse.id|string != revision_warehouse_id %}
               <option value="{{ warehouse.id }}" {% if item.primaryWarehouseId == warehouse.id|string %}selected{% endif %}>{{ warehouse.name }}</option>
               {% endfor %}
             </select>
@@ -258,6 +266,7 @@
 
             <div class="autosave-status muted" data-save-status>Картка зберігається автоматично після змін.</div>
           </form>
+          {% endif %}
           <form method="post" action="{{ url_for('admin_parts_photos') }}" enctype="multipart/form-data" class="stack part-form-vertical">
             <input type="hidden" name="part_number" value="{{ item.partNumber }}">
             <input type="hidden" name="csrf_token" value="{{ parts_photo_csrf }}">
@@ -313,14 +322,21 @@
             <input type="hidden" name="label_qty" value="{{ part.qty }}">
             <button class="btn ghost small" type="button" onclick="promptPrintLabels({{ part.id }}, {{ part.qty }})">Друк етикетки</button>
           </form>
+          {% if not part.revision_publication %}
           <button class="btn ghost small" type="button" onclick="togglePanel('part-editor-{{ part.id }}')">Редагувати</button>
+          <button class="btn ghost small" type="button" data-revision-create="product-{{ part.id }}">Додати в ревізію</button>
           <form method="post" action="{{ url_for('delete_part', part_id=part.id) }}" onsubmit="return confirmPartDelete(this, '{{ part.part_number }}')">
             <input type="hidden" name="confirm_text">
             <button class="btn ghost small" type="submit">Прибрати зі складу</button>
           </form>
+          {% endif %}
           <button class="btn danger small" type="button" data-delete-product="{{ part.part_number }}" aria-haspopup="dialog">Видалити товар</button>
         </div>
 
+        {% if part.revision_publication %}
+        {% set key = 'revision-' ~ part.revision_publication.revision_id %}
+        {{ revision_product_actions(key, revision_cards.get(key)) }}
+        {% else %}
         <div id="part-editor-{{ part.id }}" class="hidden part-editor-block">
           <form method="post" action="{{ url_for('update_part', part_id=part.id) }}" enctype="multipart/form-data" class="stack part-form-vertical">
             <input type="hidden" name="brand" value="{{ part.brand or '' }}">
@@ -383,6 +399,7 @@
             </div>
           </form>
         </div>
+        {% endif %}
       </article>
       {% else %}
       <div class="card">
@@ -431,6 +448,8 @@
     </div>
   </form>
 </dialog>
+</section>
+{% include '_revision_editor.html' %}
 
 <script>
 (() => {
@@ -922,7 +941,7 @@ function promptPrintLabels(partId, defaultQty) {
   });
 
   document.addEventListener('click', async (event) => {
-    if (!activeCard || activeCard.contains(event.target) || event.target.closest('#part-delete-dialog')) return;
+    if (!activeCard || activeCard.contains(event.target) || event.target.closest('#part-delete-dialog, #revision-editor, #revision-choice')) return;
     await closeCard(activeCard);
   });
 })();

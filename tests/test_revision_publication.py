@@ -144,6 +144,12 @@ class RevisionPublicationTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             csrf = session["avtopro_feed_form_token"]
         fields = {"csrf_token": csrf, "return_to": "guaranteed", "warehouse_id": warehouse_id}
+        self.client.post("/admin/avtopro-feeds", data={**fields, "action": "preferences",
+                                                      "markup_percent": "0", "start_price_usd": "15.50"})
+        response = self.client.get(price_path)
+        rows = list(csv.reader(io.StringIO(response.data.decode("utf-8-sig")), delimiter=";"))
+        self.assertEqual([row[1:4] for row in rows], [["01-AV", "15.50", "0"], ["MAIN-AV", "22.00", "2"]])
+        self.assertEqual(self.publication(card["id"])["qty"], 2)
         self.client.post("/admin/avtopro-feeds", data={**fields, "action": "disable"})
         with self.sessions.begin() as db:
             site.publish_existing_revision_parts(db)

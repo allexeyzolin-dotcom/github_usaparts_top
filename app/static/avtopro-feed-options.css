@@ -24,8 +24,9 @@
 .feed-photo-switch input:focus-visible + i { outline: 2px solid #3b6b9e; outline-offset: 3px; }
 .feed-photo-switch:has(input:checked) .feed-photo-off,
 .feed-photo-switch:has(input:not(:checked)) .feed-photo-on { display: none; }
-.feed-markup { display: grid; gap: 7px; }
-.feed-preferences .feed-markup input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #d9e0e8; border-radius: 8px; background: #fff; color: #273342; font: inherit; }
+.feed-numeric { display: grid; gap: 7px; }
+.feed-preferences .feed-numeric input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #d9e0e8; border-radius: 8px; background: #fff; color: #273342; font: inherit; }
+.feed-numeric small { font-size: 11px; line-height: 1.45; }
 .feed-save { justify-self: start; border: 1px solid #d9e0e8; border-radius: 8px; padding: 10px 14px; background: #f3f5f8; color: #364457; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
 .feed-save:hover { background: #e9eef3; }
 .mp-feed-all { border-color: #d5bf70; }

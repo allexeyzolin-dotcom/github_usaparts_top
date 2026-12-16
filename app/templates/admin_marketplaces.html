@@ -1,7 +1,7 @@
 {% extends 'base_admin.html' %}
 {% block admin_content %}
 <link rel="stylesheet" href="{{ url_for('static', filename='marketplaces.css') }}?v={{ marketplace_asset_version }}">
-<link rel="stylesheet" href="{{ url_for('static', filename='avtopro-feed-options.css') }}?v=20261122">
+<link rel="stylesheet" href="{{ url_for('static', filename='avtopro-feed-options.css') }}?v=20261217">
 {% macro action_fields(action) %}<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="{{ action }}">{% endmacro %}
 <div class="mp" data-busy="{{ '1' if last_run and last_run.status == 'running' else '0' }}">
   {% if preview %}<div class="mp-callout"><strong>Локальний перегляд дизайну · демонстраційні дані</strong><span>Цей перегляд не змінює товари чи замовлення у вашому магазині.</span></div>{% endif %}

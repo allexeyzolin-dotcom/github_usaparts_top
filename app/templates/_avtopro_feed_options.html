@@ -8,6 +8,10 @@
     <input type="checkbox" role="switch" name="include_photos" value="1" aria-label="Вивантажувати з фото" {% if feed.options.include_photos %}checked{% endif %}>
     <i aria-hidden="true"></i>
   </label>
-  <label class="feed-markup">Націнка, %<input type="number" name="markup_percent" min="0" max="10000" step="0.01" required value="{{ feed.options.markup_percent }}" inputmode="decimal"></label>
+  <label class="feed-numeric">Націнка, %<input type="number" name="markup_percent" min="0" max="10000" step="0.01" required value="{{ feed.options.markup_percent }}" inputmode="decimal"></label>
+  <label class="feed-numeric">Стартова ціна експорту, USD
+    <input type="number" name="start_price_usd" min="0" max="9999999999.99" step="0.01" value="{{ feed.options.start_price_usd }}" inputmode="decimal" aria-describedby="feed-start-help-{{ feed.id }}">
+    <small id="feed-start-help-{{ feed.id }}">Якщо ціна після націнки дорівнює порогу або нижча за нього, CSV передає кількість 0. Введіть 0, щоб вимкнути поріг.</small>
+  </label>
   <button class="feed-save" type="submit">Зберегти налаштування</button>
 </form>

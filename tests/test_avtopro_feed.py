@@ -199,6 +199,49 @@ class AvtoproFeedTests(unittest.TestCase):
         self.assertIn('name="markup_percent"', page.text)
         self.assertIn('role="switch"', page.text)
 
+    def test_start_price_is_warehouse_specific_and_compares_the_exported_price(self):
+        with self.sessions.begin() as db:
+            db.add(site.Part(warehouse_id=1, brand='VAG', part_number='BELOW',
+                             name='Трубка', price_usd=Decimal('7.99'), qty=2, in_stock=True))
+            db.add(site.Part(warehouse_id=1, brand='VAG', part_number='EQUAL',
+                             name='Трубка', price_usd=Decimal('8.00'), qty=3, in_stock=True))
+            db.add(site.Part(warehouse_id=1, brand='VAG', part_number='ABOVE',
+                             name='Трубка', price_usd=Decimal('8.01'), qty=4, in_stock=True))
+        self.change()
+        self.change(warehouse=2)
+        other = self.feed(2).data
+        token = self.token()
+        self.change('preferences', markup_percent='25', start_price_usd='10,00')
+
+        def rows():
+            response = self.feed()
+            self.assertEqual(response.status_code, 200, response.text)
+            return {row[1]: row[2:4] for row in csv.reader(io.StringIO(response.data.decode('utf-8-sig')), delimiter=';')}
+
+        actual = rows()
+        self.assertEqual(actual['BELOW'], ['9.99', '0'])
+        self.assertEqual(actual['EQUAL'], ['10.00', '0'])
+        self.assertEqual(actual['ABOVE'], ['10.01', '4'])
+        self.assertEqual(other, self.feed(2).data)
+        self.assertEqual(token, self.token())
+        with self.sessions() as db:
+            row = db.query(site.Part).filter_by(part_number='EQUAL').one()
+            self.assertEqual((row.price_usd, row.qty, row.in_stock), (Decimal('8.00'), 3, True))
+        self.change('preferences', markup_percent='25', start_price_usd='100')
+        self.assertTrue(all(quantity == '0' for _, quantity in rows().values()))
+        self.change('preferences', markup_percent='25', start_price_usd='0')
+        self.assertEqual(rows()['EQUAL'], ['10.00', '3'])
+        self.assertIn('Стартова ціна експорту', self.client.get('/admin/avtopro-feeds').text)
+        self.assertIn('name="start_price_usd"', self.client.get('/admin/marketplaces?tab=avtopro').text)
+
+    def test_invalid_start_price_leaves_saved_preferences_unchanged(self):
+        self.change()
+        self.change('preferences', markup_percent='0', start_price_usd='20')
+        before = self.feed().data
+        for invalid in ['-1', 'NaN', 'Infinity', '10.001']:
+            self.change('preferences', markup_percent='30', start_price_usd=invalid)
+            self.assertEqual(self.feed().data, before)
+
     def test_invalid_markup_and_csrf_leave_export_unchanged(self):
         self.change()
         before = self.feed().data

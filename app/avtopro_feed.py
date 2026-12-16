@@ -26,8 +26,19 @@ def parse_markup(value):
     return markup
 
 
-def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy='strict'):
+def parse_start_price(value):
+    try:
+        price = Decimal(str(value).strip().replace(',', '.') or '0')
+        if not price.is_finite() or not 0 <= price <= Decimal('9999999999.99') or price != price.quantize(Decimal('0.01')):
+            raise InvalidOperation
+    except (InvalidOperation, ValueError):
+        raise FeedError('Вкажіть стартову ціну від 0 до 9 999 999 999,99 USD із точністю до центів.') from None
+    return price
+
+
+def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy='strict', start_price_usd=0):
     multiplier = 1 + parse_markup(markup_percent) / 100
+    start_price = parse_start_price(start_price_usd)
     groups = {}
     shared_codes = set()
     for item in records:
@@ -49,6 +60,7 @@ def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy=
                 raise InvalidOperation
         except (InvalidOperation, ValueError):
             raise FeedError(f'Некоректна ціна товару {brand} {code}.') from None
+        export_qty = item['qty'] if price > start_price else 0
         used, restored = marked(item.get('used')), marked(item.get('restored'))
         key = (brand.casefold(), code.casefold(), used, restored)
         description = str(item.get('name') or '').replace('\r', ' ').replace('\n', ' ')
@@ -61,10 +73,10 @@ def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy=
                 row[2] = format(max(Decimal(row[2]), price), '.2f')
             elif row[2] != format(price, '.2f'):
                 raise FeedError(f'Різні ціни для однакового товару {brand} {code}.')
-            row[3] += item['qty']
+            row[3] += export_qty
             row[7] = list(dict.fromkeys(row[7] + photos))
         else:
-            groups[key] = [brand, code, format(price, '.2f'), item['qty'],
+            groups[key] = [brand, code, format(price, '.2f'), export_qty,
                            '1' if used else '', '1' if restored else '', description, photos]
             if item.get('shared_stock'):
                 shared_codes.add(key)
@@ -73,8 +85,9 @@ def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy=
     return [groups[key] for key in sorted(groups)]
 
 
-def build_price_csv(records, *, include_photos=True, markup_percent=0, price_policy='strict'):
-    rows = _price_rows(records, include_photos=include_photos, markup_percent=markup_percent, price_policy=price_policy)
+def build_price_csv(records, *, include_photos=True, markup_percent=0, price_policy='strict', start_price_usd=0):
+    rows = _price_rows(records, include_photos=include_photos, markup_percent=markup_percent,
+                       price_policy=price_policy, start_price_usd=start_price_usd)
     output = io.StringIO(newline='')
     writer = csv.writer(output, delimiter=';', lineterminator='\r\n')
     for row in rows:

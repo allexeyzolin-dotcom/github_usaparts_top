@@ -1,5 +1,5 @@
 import csv
-from .avtopro_feed import build_download_csv, build_price_csv, parse_markup, FeedError
+from .avtopro_feed import build_download_csv, build_price_csv, parse_markup, parse_start_price, FeedError
 import gzip
 import hashlib
 import io
@@ -15539,7 +15539,8 @@ def avtopro_feed_url(settings, warehouse_id):
 
 def avtopro_feed_options(settings, warehouse_id):
     value = settings.get(f"avtopro_feed_options:{warehouse_id}", "")
-    return json.loads(value) if value else {"include_photos": True, "markup_percent": "0.00"}
+    defaults = {"include_photos": True, "markup_percent": "0.00", "start_price_usd": "0.00"}
+    return {**defaults, **json.loads(value)} if value else defaults
 
 
 def avtopro_feeds(db):
@@ -15590,13 +15591,18 @@ def admin_avtopro_feeds():
             else:
                 destination = url_for("admin_avtopro_feeds")
             if action == "preferences":
+                existing_options = avtopro_feed_options(get_api_settings_map(db), warehouse_id)
                 try:
                     markup = parse_markup(request.form.get("markup_percent", ""))
+                    start_price = parse_start_price(request.form.get("start_price_usd", existing_options["start_price_usd"]))
                 except FeedError as error:
                     flash(str(error), "error")
                     return redirect(destination)
                 set_setting(db, f"avtopro_feed_options:{warehouse_id}", json.dumps({
-                    "include_photos": request.form.get("include_photos") == "1", "markup_percent": format(markup, ".2f")}))
+                    "include_photos": request.form.get("include_photos") == "1",
+                    "markup_percent": format(markup, ".2f"),
+                    "start_price_usd": format(start_price, ".2f"),
+                }))
             if action == "enable":
                 # Repeated clicks keep the existing URL, so scheduled downloads keep working.
                 ensure_avtopro_feed_token(db, warehouse_id, reenable=True)

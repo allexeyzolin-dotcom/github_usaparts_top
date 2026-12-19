@@ -64,7 +64,7 @@ class RevisionPublicationTests(unittest.TestCase):
         self.assertEqual([row["price_usd"] for row in full], [row[2] for row in rows])
 
     def test_avtopro_escapes_text_uses_absolute_photos_and_exports_only_available_stock(self):
-        self.create(part_number="000123", name='Деталь; "ліва"', description="PRIVATE",
+        self.create(part_number="000123", name='Деталь; "ліва" фото за запитом!', description="PRIVATE",
                     warehouse_name="PRIVATE WAREHOUSE", location="PRIVATE LOCATION",
                     photo_urls=["/uploads/revision_demo.jpg", "https://example.com/photo.jpg"])
         sold = self.create(part_number="SOLD")

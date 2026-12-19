@@ -78,7 +78,7 @@ class AvtoproFeedTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         new = next(row for row in rows if row[1] == '00123')
         self.assertEqual(new[:6], ['VAG', '00123', '12.35', '5', '', ''])
-        self.assertEqual(new[6], 'Трубка; "нова" фото за запитом!')
+        self.assertEqual(new[6], 'Трубка; "нова"')
         self.assertEqual(new[7], 'https://example.com/a.jpg;https://example.com/b.jpg')
         self.assertEqual(next(row for row in rows if row[1] == 'USED')[4], '1')
         for private in ['PRIVATE STOCK NOTE', 'OTHER', 'DELETED', 'SOLD', 'UNAVAILABLE']:
@@ -170,7 +170,7 @@ class AvtoproFeedTests(unittest.TestCase):
         merged = next(row for row in rows if row[1] == '00123')
         self.assertEqual(merged[2:4], ['15.00', '12'])
         self.assertEqual(next(row for row in rows if row[1] == 'OTHER')[3], '8')
-        self.assertTrue(all('фото за запитом!' in row[6] for row in rows))
+        self.assertTrue(all('фото за запитом!' not in row[6].casefold() for row in rows))
         self.assertEqual(self.feed(1, token=self.token(0)).status_code, 404)
         self.change('preferences', warehouse=0, markup_percent='12.50', include_photos='1')
         marked_rows = list(csv.reader(io.StringIO(self.feed(0).data.decode('utf-8-sig')), delimiter=';'))
@@ -253,12 +253,18 @@ class AvtoproFeedTests(unittest.TestCase):
         self.assertEqual(rejected.status_code, 403)
         self.assertEqual(self.feed().data, before)
 
-    def test_description_suffix_is_not_repeated(self):
+    def test_removes_existing_description_suffix_in_both_avtopro_exports(self):
+        name = 'Трубка — ФОТО ЗА ЗАПИТОМ!\nфото за запитом!'
         with self.sessions.begin() as db:
-            db.get(site.Part, 1).name = 'Трубка фото за запитом!'
+            db.get(site.Part, 1).name = name
         self.change()
         rows = list(csv.reader(io.StringIO(self.feed().data.decode('utf-8-sig')), delimiter=';'))
-        self.assertEqual(next(row for row in rows if row[1] == '00123')[6], 'Трубка фото за запитом!')
+        self.assertEqual(next(row for row in rows if row[1] == '00123')[6], 'Трубка')
+        download = self.client.get('/admin/export/1?format=avtopro')
+        rows = list(csv.DictReader(io.StringIO(download.data.decode('utf-8-sig')), delimiter=';'))
+        self.assertEqual(next(row for row in rows if row['Код'] == '00123')['Опис'], 'Трубка')
+        with self.sessions() as db:
+            self.assertEqual(db.get(site.Part, 1).name, name)
 
 
 if __name__ == '__main__':

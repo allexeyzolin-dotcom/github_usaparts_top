@@ -58,7 +58,7 @@
     </section>
   </div>
   <div class="mp-section-head"><h2>Прайси ваших складів</h2><a href="{{ url_for('admin_avtopro_feeds') }}">Інструкція та колонки CSV ↗</a></div>
-  <p class="mp-muted">Актуальні товари з залишком понад нуль. Ціна у прайсі дорівнює базовій USD-ціні з указаною націнкою. До описів додається «фото за запитом!».</p>
+  <p class="mp-muted">Актуальні товари з залишком понад нуль. Ціна у прайсі дорівнює базовій USD-ціні з указаною націнкою.</p>
   <div class="mp-feed-grid">
     {% for feed in feeds %}
     <article class="mp-card {{ 'mp-feed-all' if feed.all_stock else '' }}" aria-label="{{ feed.name }}">

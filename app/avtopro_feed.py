@@ -1,6 +1,7 @@
 """Deterministic Avtopro price files; no inventory mutations or network calls."""
 import csv
 import io
+import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 
@@ -14,6 +15,7 @@ def marked(value):
 
 DOWNLOAD_COLUMNS = ('Виробник', 'Код', 'Ціна', 'Кількість', 'Опис', 'Б/В',
                     'Реставрація', 'Фото', 'Вага, кг', 'Глибина, см', 'Ширина, см', 'Висота, см')
+PHOTO_REQUEST_SUFFIX = re.compile(r'(?:[\s,;:–—-]*\bфото\s+за\s+запитом\s*!+)+\s*$', re.IGNORECASE)
 
 
 def parse_markup(value):
@@ -63,7 +65,8 @@ def _price_rows(records, *, include_photos=True, markup_percent=0, price_policy=
         export_qty = item['qty'] if price > start_price else 0
         used, restored = marked(item.get('used')), marked(item.get('restored'))
         key = (brand.casefold(), code.casefold(), used, restored)
-        description = str(item.get('name') or '').replace('\r', ' ').replace('\n', ' ')
+        name = str(item.get('name') or '')
+        description = PHOTO_REQUEST_SUFFIX.sub('', name).replace('\r', ' ').replace('\n', ' ').strip()
         photos = list(dict.fromkeys(item.get('photos') or [])) if include_photos else []
         if key in groups:
             if item.get('shared_stock') or key in shared_codes:
@@ -91,8 +94,6 @@ def build_price_csv(records, *, include_photos=True, markup_percent=0, price_pol
     output = io.StringIO(newline='')
     writer = csv.writer(output, delimiter=';', lineterminator='\r\n')
     for row in rows:
-        if 'фото за запитом!' not in row[6].casefold():
-            row[6] = f'{row[6]} фото за запитом!'.strip()
         writer.writerow(row[:7] + [';'.join(row[7])])
     return output.getvalue().encode('utf-8-sig'), len(rows)
 
